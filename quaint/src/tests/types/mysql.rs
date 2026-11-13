@@ -69,13 +69,25 @@ test_type!(mediumint(
     Value::int32(8388607)
 ));
 
-test_type!(mediumint_unsigned(
+#[cfg(feature = "mysql-native")]
+test_type_impl!(mediumint_unsigned(
     mysql,
     "mediumint unsigned",
     ColumnType::Int64,
     Value::null_int64(),
     Value::int64(0),
     Value::int64(16777215)
+));
+
+// R3 reports unsigned MEDIUMINT as INT4; its full range fits in i32.
+#[cfg(feature = "kingbase-mysql-native")]
+test_type_impl!(mediumint_unsigned_kingbase_mysql(
+    kingbase_mysql,
+    "mediumint unsigned",
+    ColumnType::Int32,
+    Value::null_int32(),
+    Value::int32(0),
+    Value::int32(16777215)
 ));
 
 test_type!(int(

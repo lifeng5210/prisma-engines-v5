@@ -13,9 +13,30 @@ pub struct Mysql<'a> {
     parameters: Vec<Value<'a>>,
     /// The table a deleting or updating query is acting on.
     target_table: Option<Table<'a>>,
+    escape_identifiers: bool,
 }
 
 impl<'a> Mysql<'a> {
+    #[cfg(feature = "kingbase-mysql")]
+    pub(super) fn build_for_kingbase<Q: Into<Query<'a>>>(query: Q) -> crate::Result<(String, Vec<Value<'a>>)> {
+        Self::build_with_identifier_escaping(query, true)
+    }
+
+    fn build_with_identifier_escaping<Q: Into<Query<'a>>>(
+        query: Q,
+        escape_identifiers: bool,
+    ) -> crate::Result<(String, Vec<Value<'a>>)> {
+        let query = query.into();
+        let mut mysql = Mysql {
+            query: String::with_capacity(4096),
+            parameters: Vec::with_capacity(128),
+            target_table: get_target_table(&query),
+            escape_identifiers,
+        };
+        mysql.visit_query(query)?;
+        Ok((mysql.query, mysql.parameters))
+    }
+
     fn visit_regular_equality_comparison(&mut self, left: Expression<'a>, right: Expression<'a>) -> visitor::Result {
         self.visit_expression(left)?;
         self.write(" = ")?;
@@ -131,16 +152,15 @@ impl<'a> Visitor<'a> for Mysql<'a> {
     where
         Q: Into<Query<'a>>,
     {
-        let query = query.into();
-        let mut mysql = Mysql {
-            query: String::with_capacity(4096),
-            parameters: Vec::with_capacity(128),
-            target_table: get_target_table(&query),
-        };
+        Self::build_with_identifier_escaping(query, false)
+    }
 
-        Mysql::visit_query(&mut mysql, query)?;
-
-        Ok((mysql.query, mysql.parameters))
+    fn surround_with_backticks(&mut self, part: &str) -> visitor::Result {
+        if self.escape_identifiers {
+            self.write(format!("`{}`", part.replace('`', "``")))
+        } else {
+            self.surround_with(Self::C_BACKTICK_OPEN, Self::C_BACKTICK_CLOSE, |s| s.write(part))
+        }
     }
 
     fn write<D: fmt::Display>(&mut self, s: D) -> visitor::Result {

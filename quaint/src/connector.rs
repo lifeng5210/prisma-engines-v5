@@ -19,7 +19,13 @@ pub mod metrics;
 pub mod native;
 mod queryable;
 mod result_set;
-#[cfg(any(feature = "mssql-native", feature = "postgresql-native", feature = "mysql-native"))]
+#[cfg(any(
+    feature = "mssql-native",
+    feature = "postgresql-native",
+    feature = "mysql-native",
+    feature = "kingbase-mysql-native",
+    feature = "kingbase-oracle-native"
+))]
 mod timeout;
 mod transaction;
 #[cfg(not(target_arch = "wasm32"))]
@@ -70,3 +76,17 @@ pub(crate) mod mssql;
 pub use mssql::native::*;
 #[cfg(feature = "mssql")]
 pub use mssql::*;
+
+#[cfg(feature = "kingbase-mysql")]
+pub(crate) mod kingbase_mysql;
+#[cfg(feature = "kingbase-mysql-native")]
+pub use kingbase_mysql::native::*;
+#[cfg(feature = "kingbase-mysql")]
+pub use kingbase_mysql::*;
+
+#[cfg(feature = "kingbase-oracle")]
+pub(crate) mod kingbase_oracle;
+#[cfg(feature = "kingbase-oracle-native")]
+pub use kingbase_oracle::native::*;
+#[cfg(feature = "kingbase-oracle")]
+pub use kingbase_oracle::*;

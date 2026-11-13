@@ -1,7 +1,7 @@
 use crate::common::*;
 use psl::{
     builtin_connectors::{KingbaseOracleNumberArguments, KingbaseOracleType, KINGBASE_ORACLE},
-    datamodel_connector::ConnectorCapability,
+    datamodel_connector::{ConnectorCapability, NativeTypeInstance},
     parser_database::{ReferentialAction, ScalarType},
 };
 
@@ -469,7 +469,7 @@ fn all_native_types_use_v5_constructors() {
         let args = match constructor.name {
             "Number" => vec!["20", "4"],
             "Float" => vec!["53"],
-            "Char" | "VarChar2" | "NChar" | "NVarChar2" => vec!["32"],
+            "Char" | "VarChar2" | "CharByte" | "VarChar2Byte" | "NChar" | "NVarChar2" => vec!["32"],
             "Timestamp" | "TimestampTz" | "TimestampLocalTz" => vec!["3"],
             _ => vec![],
         };
@@ -580,5 +580,68 @@ fn json_and_xml_cannot_be_index_or_primary_keys() {
             "",
             "cannot be used",
         );
+    }
+}
+
+#[test]
+fn additional_native_types_validate_v5_scalar_mappings() {
+    for (field, native) in [
+        ("fixed String @db.CharByte(8)", CharByte(8)),
+        ("variable String @db.VarChar2Byte(8)", VarChar2Byte(8)),
+        ("row String @db.RowId", RowId),
+        ("universal String @db.URowId(4000)", URowId(Some(4000))),
+        ("unbounded String @db.URowId", URowId(None)),
+        ("integer Int @db.BinaryInteger", BinaryInteger),
+    ] {
+        valid(PROVIDER, &format!("model Item {{\n id Int @id\n {field}\n}}"), "");
+        assert_eq!(
+            KINGBASE_ORACLE.scalar_type_for_native_type(&NativeTypeInstance::new(native)),
+            if native == BinaryInteger {
+                ScalarType::Int
+            } else {
+                ScalarType::String
+            }
+        );
+    }
+    for name in ["CharByte", "VarChar2Byte", "URowId"] {
+        for length in [1, 10_485_760] {
+            valid(
+                PROVIDER,
+                &format!("model Item {{\n id Int @id\n value String @db.{name}({length})\n}}"),
+                "",
+            );
+        }
+    }
+}
+
+#[test]
+fn additional_native_type_lengths_are_checked() {
+    for name in ["CharByte", "VarChar2Byte", "URowId"] {
+        for length in [0, 10_485_761] {
+            invalid(
+                PROVIDER,
+                &format!("model Item {{\n id Int @id\n value String @db.{name}({length})\n}}"),
+                "",
+                "Length must be between 1 and 10,485,760.",
+            );
+        }
+    }
+}
+
+#[test]
+fn additional_native_types_reject_missing_arguments_and_wrong_scalar_types() {
+    for field in [
+        "value String @db.CharByte",
+        "value String @db.VarChar2Byte",
+        "value String @db.RowId(1)",
+        "value String @db.URowId(1, 2)",
+        "value Int @db.BinaryInteger(1)",
+        "value Int @db.RowId",
+        "value Int @db.URowId",
+        "value Int @db.CharByte(8)",
+        "value Int @db.VarChar2Byte(8)",
+        "value String @db.BinaryInteger",
+    ] {
+        parse_unwrap_err(&format!("datasource db {{\n provider = \"{PROVIDER}\"\n url = \"kingbase-oracle://localhost/prisma\"\n}}\nmodel Item {{\n id Int @id\n {field}\n}}"));
     }
 }
