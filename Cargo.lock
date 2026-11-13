@@ -5585,7 +5585,7 @@ dependencies = [
  "sql-ddl",
  "sql-schema-describer",
  "sqlformat",
- "sqlparser",
+ "sqlparser 0.32.0",
  "sqlx-core",
  "sqlx-sqlite",
  "tokio",
@@ -5615,6 +5615,7 @@ dependencies = [
  "quaint",
  "regex",
  "serde",
+ "sqlparser 0.61.0",
  "test-macros",
  "test-setup",
  "tokio",
@@ -5639,6 +5640,15 @@ name = "sqlparser"
 version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0366f270dbabb5cc2e4c88427dc4c08bba144f81e32fbd459a013f26a4d16aa0"
+dependencies = [
+ "log",
+]
+
+[[package]]
+name = "sqlparser"
+version = "0.61.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dbf5ea8d4d7c808e1af1cbabebca9a2abe603bcefc22294c5b95018d53200cb7"
 dependencies = [
  "log",
 ]

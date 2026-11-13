@@ -85,7 +85,8 @@ impl KingbaseOracleUrl {
         self.url.port().unwrap_or(super::DEFAULT_KINGBASE_ORACLE_PORT)
     }
 
-    pub(crate) fn socket_timeout(&self) -> Option<Duration> {
+    /// Configured query response timeout, used in user-facing connection errors.
+    pub fn socket_timeout(&self) -> Option<Duration> {
         self.query_params.socket_timeout
     }
 

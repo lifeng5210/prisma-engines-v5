@@ -2,7 +2,7 @@ mod column;
 mod differ_database;
 mod enums;
 mod index;
-mod sql_schema_differ_flavour;
+pub(crate) mod sql_schema_differ_flavour;
 mod table;
 
 pub(crate) use column::{ColumnChange, ColumnChanges};
@@ -362,9 +362,25 @@ fn push_created_index_steps(steps: &mut Vec<SqlMigrationStep>, db: &DifferDataba
 
 fn push_dropped_index_steps(steps: &mut Vec<SqlMigrationStep>, db: &DifferDatabase<'_>) {
     let mut drop_indexes = HashSet::new();
+    let mut recreate_fkeys = HashSet::new();
 
     for tables in db.non_redefined_table_pairs() {
         for index in tables.dropped_indexes() {
+            if db.flavour.should_recreate_fks_covered_by_deleted_indexes() {
+                let dropped = tables.dropped_foreign_keys().map(|fk| fk.id).collect::<HashSet<_>>();
+                let covered = index::get_fks_covered_by_index(tables.previous(), index)
+                    .filter(|fk| !dropped.contains(&fk.id))
+                    .collect::<Vec<_>>();
+                // Keep an index implicitly owned by an unchanged foreign key.
+                if index.index_type() == sql_schema_describer::IndexType::Normal
+                    && covered
+                        .iter()
+                        .any(|fk| fk.constrained_columns().len() == index.columns().len())
+                {
+                    continue;
+                }
+                recreate_fkeys.extend(covered.iter().map(|fk| fk.id));
+            }
             // On MySQL, foreign keys automatically create indexes. These foreign-key-created
             // indexes should only be dropped as part of the foreign key.
             if db.flavour.should_skip_fk_indexes() && index::index_covers_fk(tables.previous(), index) {
@@ -385,6 +401,24 @@ fn push_dropped_index_steps(steps: &mut Vec<SqlMigrationStep>, db: &DifferDataba
         }
     }
 
+    for foreign_key_id in recreate_fkeys {
+        steps.push(SqlMigrationStep::DropForeignKey { foreign_key_id });
+        let previous = db.schemas.previous.describer_schema.walk(foreign_key_id);
+        if let Some(next) = db
+            .non_redefined_table_pairs()
+            .find(|table| table.previous().id == previous.table().id)
+            .and_then(|table| {
+                table
+                    .next()
+                    .foreign_keys()
+                    .find(|fk| foreign_keys_match(MigrationPair::new(&previous, fk), db))
+            })
+        {
+            steps.push(SqlMigrationStep::AddForeignKey {
+                foreign_key_id: next.id,
+            });
+        }
+    }
     for index_id in drop_indexes.into_iter() {
         steps.push(SqlMigrationStep::DropIndex { index_id })
     }
