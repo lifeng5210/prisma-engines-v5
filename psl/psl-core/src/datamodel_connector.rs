@@ -295,6 +295,8 @@ pub enum Flavour {
     Mysql,
     Postgres,
     Sqlite,
+    KingbaseMysql,
+    KingbaseOracle,
 }
 
 impl FromStr for Flavour {
@@ -302,6 +304,8 @@ impl FromStr for Flavour {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "mysql" => Ok(Self::Mysql),
+            "kingbase-mysql" | "kingbase" => Ok(Self::KingbaseMysql),
+            "kingbase-oracle" => Ok(Self::KingbaseOracle),
             "postgres" => Ok(Self::Postgres),
             "cockroachdb" => Ok(Self::Cockroach),
             "mssql" => Ok(Self::Sqlserver),
