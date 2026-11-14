@@ -270,6 +270,12 @@ pub trait Connector: Send + Sync {
         Default::default()
     }
 
+    /// Decode a JSON scalar embedded in a relation result. Connectors may encode
+    /// JSON columns as text to distinguish SQL NULL from the JSON null value.
+    fn parse_json_value(&self, value: serde_json::Value) -> Result<prisma_value::PrismaValue, serde_json::Error> {
+        Ok(prisma_value::PrismaValue::Json(serde_json::to_string(&value)?))
+    }
+
     fn parse_json_datetime(
         &self,
         _str: &str,

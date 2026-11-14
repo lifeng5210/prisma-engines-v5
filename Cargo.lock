@@ -4397,6 +4397,7 @@ dependencies = [
  "tracing-error",
  "tracing-futures",
  "tracing-subscriber",
+ "url",
  "user-facing-errors",
 ]
 

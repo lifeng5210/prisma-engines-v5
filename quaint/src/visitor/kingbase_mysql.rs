@@ -1,16 +1,24 @@
 use crate::{
-    ast::{Query, Value, ValueType},
+    ast::{Expression, ExpressionKind, Query, TypeFamily, Value, ValueType},
     error::{Error, ErrorKind},
-    visitor::Mysql,
+    visitor::{self, mysql::MysqlVisitorHooks, Mysql, Visitor},
 };
 
-/// MySQL SQL generation with Kingbase-specific full-text search and identifier escaping.
+/// MySQL SQL generation with Kingbase-specific full-text search, JSON literals and identifier escaping.
 pub struct KingbaseMysql;
 impl KingbaseMysql {
     pub fn build<'a, Q: Into<Query<'a>>>(query: Q) -> crate::Result<(String, Vec<Value<'a>>)> {
-        let (sql, parameters) = Mysql::build_for_kingbase(query)?;
+        let (sql, parameters) = Mysql::build_with_hooks(
+            query,
+            true,
+            MysqlVisitorHooks {
+                json_build_obj_expr: Some(visit_json_build_obj_expr),
+                raw_json: Some(visit_raw_json),
+            },
+        )?;
         let count = parameter_positions(&sql).len();
         let sql = rewrite_full_text_search(sql, &parameters)?;
+        let sql = rewrite_integer_coalesce_parameters(sql, &parameters);
         if parameter_positions(&sql).len() != count {
             return Err(fulltext_conversion_error(
                 "Kingbase SQL rewrite changed the parameter count",
@@ -18,6 +26,95 @@ impl KingbaseMysql {
         }
         Ok((sql, parameters))
     }
+}
+
+/// KES can infer a text operand for COALESCE(COUNT(...), ?) even when
+/// the protocol declares an integer. Cast direct integer arguments explicitly.
+fn rewrite_integer_coalesce_parameters(sql: String, parameters: &[Value<'_>]) -> String {
+    if parameters.is_empty() {
+        return sql;
+    }
+    let positions = parameter_positions(&sql);
+    let mut edits = Vec::new();
+    let mut search_start = 0;
+    while let Some((_, open)) = find_function(&sql, search_start, "COALESCE") {
+        let close = match matching_parenthesis(&sql, open) {
+            Some(close) => close,
+            None => break,
+        };
+        let mut argument_start = open + 1;
+        let mut cursor = argument_start;
+        while cursor <= close {
+            if cursor == close || sql.as_bytes()[cursor] == b',' {
+                let argument = &sql[argument_start..cursor];
+                if argument.trim() == "?" {
+                    let position = argument_start + argument.find('?').unwrap();
+                    if let Ok(index) = positions.binary_search(&position) {
+                        let cast = match parameters.get(index).map(|value| &value.typed) {
+                            Some(ValueType::Int32(_)) => Some("INTEGER"),
+                            Some(ValueType::Int64(_)) => Some("BIGINT"),
+                            _ => None,
+                        };
+                        if let Some(cast) = cast {
+                            edits.push((position, cast));
+                        }
+                    }
+                }
+                argument_start = cursor + 1;
+            } else if let Some(end) = non_code_end(&sql, cursor) {
+                cursor = end;
+                continue;
+            } else if sql.as_bytes()[cursor] == b'(' {
+                if let Some(end) = matching_parenthesis(&sql, cursor) {
+                    cursor = end + 1;
+                    continue;
+                }
+            }
+            cursor += 1;
+        }
+        // Inspect nested COALESCE expressions as well; edits are disjoint.
+        search_start = open + 1;
+    }
+    if edits.is_empty() {
+        return sql;
+    }
+    edits.sort_unstable_by_key(|(position, _)| *position);
+    let mut result = String::with_capacity(sql.len() + edits.len() * 16);
+    let mut cursor = 0;
+    for (position, cast) in edits {
+        result.push_str(&sql[cursor..position]);
+        result.push_str("CAST(? AS ");
+        result.push_str(cast);
+        result.push(')');
+        cursor = position + 1;
+    }
+    result.push_str(&sql[cursor..]);
+    result
+}
+
+fn visit_json_build_obj_expr<'a>(visitor: &mut Mysql<'a>, expr: Expression<'a>) -> visitor::Result {
+    if let ExpressionKind::Column(column) = expr.kind() {
+        match (column.type_family.as_ref(), column.native_type.as_deref()) {
+            (
+                Some(TypeFamily::Text(_)),
+                Some("LONGBLOB" | "BLOB" | "MEDIUMBLOB" | "SMALLBLOB" | "TINYBLOB" | "VARBINARY" | "BINARY" | "BIT"),
+            ) => {
+                return visitor.surround_with("to_base64(CAST(", " AS VARBINARY))", |visitor| {
+                    visitor.visit_expression(expr)
+                });
+            }
+            (_, Some("FLOAT")) => {
+                return visitor.surround_with("CAST(", " AS CHAR)", |visitor| visitor.visit_expression(expr));
+            }
+            _ => {}
+        }
+    }
+    visitor.visit_expression(expr)
+}
+
+fn visit_raw_json(visitor: &mut Mysql<'_>, value: &serde_json::Value) -> visitor::Result {
+    let json = serde_json::to_string(value)?.replace('\'', "''");
+    visitor.write(format!("CAST('{json}' AS JSON)"))
 }
 
 /// Rewrites MySQL MATCH SQL to Kingbase full-text functions while preserving
@@ -332,6 +429,111 @@ fn matching_parenthesis(sql: &str, open_paren: usize) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::{ast::*, visitor::Visitor};
+    #[test]
+    fn coalesce_integer_parameters_use_explicit_types_and_keep_bind_order() {
+        let nested = coalesce::<Expression, _>(vec![Column::from("count").into(), Value::int32(0).into()]);
+        let query = Select::default()
+            .value(Value::int64(7))
+            .value(coalesce::<Expression, _>(vec![nested.into(), Value::int64(1).into()]))
+            .value(Value::text("COALESCE(?, ?)"));
+        let (sql, params) = KingbaseMysql::build(query.clone()).unwrap();
+        assert_eq!(
+            sql,
+            "SELECT ?, COALESCE(COALESCE(`count`, CAST(? AS INTEGER)), CAST(? AS BIGINT)), ?"
+        );
+        assert_eq!(
+            params,
+            vec![
+                Value::int64(7),
+                Value::int32(0),
+                Value::int64(1),
+                Value::text("COALESCE(?, ?)")
+            ]
+        );
+        let (sql, mysql_params) = Mysql::build(query).unwrap();
+        assert_eq!(sql, "SELECT ?, COALESCE(COALESCE(`count`, ?), ?), ?");
+        assert_eq!(mysql_params, params);
+    }
+
+    #[test]
+    fn coalesce_rewrite_ignores_quoted_commented_and_qualified_functions() {
+        let sql = "SELECT 'COALESCE(?, ?)', `COALESCE(?)`, custom.COALESCE(?, ?), /* COALESCE(?, ?) */ COALESCE(`n`, ?) -- COALESCE(?, ?)";
+        let params = vec![Value::int64(1), Value::int64(2), Value::int64(0)];
+        assert_eq!(
+            rewrite_integer_coalesce_parameters(sql.into(), &params),
+            sql.replace("COALESCE(`n`, ?)", "COALESCE(`n`, CAST(? AS BIGINT))")
+        );
+    }
+
+    #[test]
+    fn coalesce_rewrite_preserves_other_parameter_types_and_compound_expressions() {
+        let sql = "SELECT COALESCE(?, ?), COALESCE(NULL, ? + 1)";
+        let params = vec![
+            Value::text("text"),
+            Value::numeric("1.25".parse().unwrap()),
+            Value::int64(0),
+        ];
+        assert_eq!(rewrite_integer_coalesce_parameters(sql.into(), &params), sql);
+    }
+
+    #[test]
+    fn json_float_cast_is_scoped_to_kingbase() {
+        let column = Column::from("value").native_column_type(Some("FLOAT"));
+        let query = Select::default().value(json_build_object(vec![("value".into(), column.into())]));
+        let (sql, params) = KingbaseMysql::build(query.clone()).unwrap();
+        assert_eq!(sql, "SELECT JSON_OBJECT('value', CAST(`value` AS CHAR))");
+        assert!(params.is_empty());
+        let (sql, params) = Mysql::build(query).unwrap();
+        assert_eq!(sql, "SELECT JSON_OBJECT('value', CONVERT(`value`, CHAR))");
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn json_binary_cast_preserves_width_without_changing_mysql() {
+        for native_type in [
+            "BIT",
+            "BINARY",
+            "VARBINARY",
+            "TINYBLOB",
+            "SMALLBLOB",
+            "MEDIUMBLOB",
+            "BLOB",
+            "LONGBLOB",
+        ] {
+            let column = Column::from("value")
+                .native_column_type(Some(native_type))
+                .type_family(TypeFamily::Text(None));
+            let query = Select::default().value(json_build_object(vec![("value".into(), column.into())]));
+            let (sql, params) = KingbaseMysql::build(query.clone()).unwrap();
+            assert_eq!(
+                sql,
+                "SELECT JSON_OBJECT('value', to_base64(CAST(`value` AS VARBINARY)))"
+            );
+            assert!(params.is_empty());
+            let (sql, params) = Mysql::build(query).unwrap();
+            assert_eq!(sql, "SELECT JSON_OBJECT('value', to_base64(`value`))");
+            assert!(params.is_empty());
+        }
+    }
+
+    #[test]
+    fn raw_json_literals_use_native_cast_and_keep_mysql_output_unchanged() {
+        use crate::ast::*;
+        for json in [
+            serde_json::json!([]),
+            serde_json::json!({"text": "it's fine", "values": [null, true, 1]}),
+        ] {
+            let query = Select::default().value(Value::json(json.clone()).raw());
+            let literal = serde_json::to_string(&json).unwrap();
+            let (sql, params) = KingbaseMysql::build(query.clone()).unwrap();
+            assert_eq!(sql, format!("SELECT CAST('{}' AS JSON)", literal.replace('\'', "''")));
+            assert!(params.is_empty());
+            let (sql, params) = Mysql::build(query).unwrap();
+            assert_eq!(sql, format!("SELECT CONVERT('{literal}', JSON)"));
+            assert!(params.is_empty());
+        }
+    }
+
     #[test]
     fn json_path_parameters_keep_mysql_sql_and_bind_order() {
         for path in ["$.a", "$.\"汉字\"", "$[1]", "$.\"a\\\":{\""] {

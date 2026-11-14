@@ -251,4 +251,138 @@ impl Connector for KingbaseOracleDatamodelConnector {
     fn flavour(&self) -> Flavour {
         Flavour::KingbaseOracle
     }
+    fn parse_json_datetime(
+        &self,
+        value: &str,
+        native_type: Option<NativeTypeInstance>,
+    ) -> chrono::ParseResult<chrono::DateTime<chrono::FixedOffset>> {
+        let native_type = native_type
+            .as_ref()
+            .map(|native| native.downcast_ref::<KingbaseOracleType>());
+        let parse_zoned = || {
+            chrono::DateTime::parse_from_rfc3339(value).map(|value| value.with_timezone(&chrono::Utc).fixed_offset())
+        };
+        match native_type {
+            Some(TimestampTz(_)) => parse_zoned(),
+            Some(Date | Timestamp(_) | TimestampLocalTz(_)) | None => {
+                chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f")
+                    .map(|value| value.and_utc().fixed_offset())
+                    .or_else(|_| parse_zoned())
+            }
+            _ => unreachable!("expected an Oracle date or timestamp native type"),
+        }
+    }
+
+    fn parse_json_bytes(
+        &self,
+        value: &str,
+        _native_type: Option<NativeTypeInstance>,
+    ) -> prisma_value::PrismaValueResult<Vec<u8>> {
+        let invalid = || prisma_value::ConversionFailure::new("Oracle hex encoded bytes", "PrismaValue::Bytes");
+        let hex = value.strip_prefix("\\x").ok_or_else(invalid)?;
+        hex::decode(hex).map_err(|_| invalid())
+    }
+
+    fn parse_json_value(&self, value: serde_json::Value) -> Result<prisma_value::PrismaValue, serde_json::Error> {
+        match value {
+            serde_json::Value::Null => Ok(prisma_value::PrismaValue::Null),
+            serde_json::Value::String(encoded) => {
+                let value: serde_json::Value = serde_json::from_str(&encoded)?;
+                Ok(prisma_value::PrismaValue::Json(value.to_string()))
+            }
+            value => Ok(prisma_value::PrismaValue::Json(serde_json::to_string(&value)?)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prisma_value::PrismaValue;
+    use serde_json::json;
+
+    #[test]
+    fn relation_json_preserves_database_null_and_all_json_value_types() {
+        let connector = KingbaseOracleDatamodelConnector;
+        assert_eq!(
+            connector.parse_json_value(serde_json::Value::Null).unwrap(),
+            PrismaValue::Null
+        );
+        for value in [
+            json!(null),
+            json!("null"),
+            json!(""),
+            json!("123"),
+            json!("\"quoted\""),
+            json!(123),
+            json!(true),
+            json!([1, null]),
+            json!({"a": 1}),
+        ] {
+            let encoded = json!(serde_json::to_string(&value).unwrap());
+            assert_eq!(
+                connector.parse_json_value(encoded).unwrap(),
+                PrismaValue::Json(value.to_string())
+            );
+        }
+        assert!(connector.parse_json_value(json!("not json")).is_err());
+    }
+
+    #[test]
+    fn relation_datetimes_normalize_zoned_values_and_keep_naive_utc_components() {
+        let connector = KingbaseOracleDatamodelConnector;
+        let expected = chrono::DateTime::parse_from_rfc3339("2024-01-02T00:00:00.123Z").unwrap();
+        for native in [Date, Timestamp(Some(3)), TimestampLocalTz(Some(3))] {
+            assert_eq!(
+                connector
+                    .parse_json_datetime("2024-01-02T00:00:00.123000", Some(NativeTypeInstance::new(native)))
+                    .unwrap(),
+                expected
+            );
+        }
+        for value in [
+            "2024-01-02T00:00:00.123Z",
+            "2024-01-02T08:00:00.123+08:00",
+            "2024-01-01T19:00:00.123-05:00",
+        ] {
+            let actual = connector
+                .parse_json_datetime(value, Some(NativeTypeInstance::new(TimestampTz(Some(3)))))
+                .unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(actual.offset().local_minus_utc(), 0);
+        }
+        assert!(connector.parse_json_datetime("invalid", None).is_err());
+        assert!(connector
+            .parse_json_datetime(
+                "2024-01-02T00:00:00.123",
+                Some(NativeTypeInstance::new(TimestampTz(Some(3))))
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn relation_blob_values_decode_hex_and_reject_invalid_encodings() {
+        let connector = KingbaseOracleDatamodelConnector;
+        assert_eq!(
+            connector.parse_json_bytes(r"\x000102ff", None).unwrap(),
+            vec![0, 1, 2, 255]
+        );
+        assert_eq!(connector.parse_json_bytes(r"\x", None).unwrap(), Vec::<u8>::new());
+        for value in ["", "0001", r"\x0", r"\xgg"] {
+            assert!(connector.parse_json_bytes(value, None).is_err(), "{value}");
+        }
+    }
+
+    #[cfg(feature = "postgresql")]
+    #[test]
+    fn default_relation_json_decoding_keeps_postgres_behavior() {
+        for value in [json!(null), json!("null"), json!({"a": 1})] {
+            assert_eq!(
+                crate::builtin_connectors::POSTGRES
+                    .parse_json_value(value.clone())
+                    .unwrap(),
+                PrismaValue::Json(value.to_string())
+            );
+        }
+    }
 }

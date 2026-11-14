@@ -14,17 +14,21 @@ pub struct Mysql<'a> {
     /// The table a deleting or updating query is acting on.
     target_table: Option<Table<'a>>,
     escape_identifiers: bool,
+    hooks: MysqlVisitorHooks,
+}
+
+/// Optional rendering overrides for callers reusing MySQL SQL generation.
+#[derive(Default)]
+pub(super) struct MysqlVisitorHooks {
+    pub json_build_obj_expr: Option<for<'a> fn(&mut Mysql<'a>, Expression<'a>) -> visitor::Result>,
+    pub raw_json: Option<for<'a> fn(&mut Mysql<'a>, &serde_json::Value) -> visitor::Result>,
 }
 
 impl<'a> Mysql<'a> {
-    #[cfg(feature = "kingbase-mysql")]
-    pub(super) fn build_for_kingbase<Q: Into<Query<'a>>>(query: Q) -> crate::Result<(String, Vec<Value<'a>>)> {
-        Self::build_with_identifier_escaping(query, true)
-    }
-
-    fn build_with_identifier_escaping<Q: Into<Query<'a>>>(
+    pub(super) fn build_with_hooks<Q: Into<Query<'a>>>(
         query: Q,
         escape_identifiers: bool,
+        hooks: MysqlVisitorHooks,
     ) -> crate::Result<(String, Vec<Value<'a>>)> {
         let query = query.into();
         let mut mysql = Mysql {
@@ -32,6 +36,7 @@ impl<'a> Mysql<'a> {
             parameters: Vec::with_capacity(128),
             target_table: get_target_table(&query),
             escape_identifiers,
+            hooks,
         };
         mysql.visit_query(query)?;
         Ok((mysql.query, mysql.parameters))
@@ -113,6 +118,10 @@ impl<'a> Mysql<'a> {
     }
 
     fn visit_json_build_obj_expr(&mut self, expr: Expression<'a>) -> crate::Result<()> {
+        if let Some(render) = self.hooks.json_build_obj_expr {
+            return render(self, expr);
+        }
+
         match expr.kind() {
             // Convert bytes data to base64
             ExpressionKind::Column(col) => match (col.type_family.as_ref(), col.native_type.as_deref()) {
@@ -152,7 +161,7 @@ impl<'a> Visitor<'a> for Mysql<'a> {
     where
         Q: Into<Query<'a>>,
     {
-        Self::build_with_identifier_escaping(query, false)
+        Self::build_with_hooks(query, false, MysqlVisitorHooks::default())
     }
 
     fn surround_with_backticks(&mut self, part: &str) -> visitor::Result {
@@ -203,8 +212,12 @@ impl<'a> Visitor<'a> for Mysql<'a> {
 
             ValueType::Json(j) => match j {
                 Some(ref j) => {
-                    let s = serde_json::to_string(&j)?;
-                    Some(self.write(format!("CONVERT('{s}', JSON)")))
+                    if let Some(render) = self.hooks.raw_json {
+                        Some(render(self, j))
+                    } else {
+                        let s = serde_json::to_string(&j)?;
+                        Some(self.write(format!("CONVERT('{s}', JSON)")))
+                    }
                 }
                 None => None,
             },

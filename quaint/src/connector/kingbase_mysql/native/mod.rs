@@ -234,6 +234,10 @@ impl KingbaseMysql {
                 .with_current_subscriber(),
         );
 
+        // MySQL TIMESTAMP is session-zone dependent when serialized into JSON.
+        // Prisma DateTime values are UTC in both query and join load strategies.
+        timeout::socket(url.socket_timeout(), client.simple_query("SET TIME ZONE 'UTC'")).await?;
+
         Ok(Self {
             client,
             operation: Mutex::new(()),
@@ -603,6 +607,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timestamps_preserve_utc_in_binary_and_json_results() {
+        let connection = Quaint::new(CONN_STR.as_str()).await.unwrap();
+        let table = format!("r3_timestamp_{}", uuid::Uuid::new_v4().simple());
+        connection
+            .raw_cmd(&format!(
+                "CREATE TEMPORARY TABLE `{table}` (ts TIMESTAMP(3), dt DATETIME(3))"
+            ))
+            .await
+            .unwrap();
+        let instant = chrono::DateTime::parse_from_rfc3339("2016-09-24T14:01:30.213Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        connection
+            .execute_raw(
+                &format!("INSERT INTO `{table}` VALUES (?, ?)"),
+                &[Value::datetime(instant), Value::datetime(instant)],
+            )
+            .await
+            .unwrap();
+        let rows = connection
+            .query_raw(
+                &format!("SELECT ts, dt, JSON_OBJECT('ts', ts, 'dt', dt) FROM `{table}`"),
+                &[],
+            )
+            .await
+            .unwrap();
+        let row = rows.first().unwrap();
+        assert_eq!(row[0].as_datetime(), Some(instant));
+        assert_eq!(row[1].as_datetime(), Some(instant));
+        let json = row[2].as_json().unwrap();
+        assert_eq!(json["ts"], json["dt"]);
+        assert_eq!(json["ts"], "2016-09-24 14:01:30.213000");
+    }
+
+    #[tokio::test]
     async fn r3_tinyint_parameters_reject_overflow_without_inserting_rows() {
         let connection = Quaint::new(CONN_STR.as_str()).await.unwrap();
         let table = format!("r3_tinyint_{}", uuid::Uuid::new_v4().simple());
@@ -614,10 +653,13 @@ mod tests {
         let select = format!("SELECT value FROM `{table}`");
 
         for integer in [i32::MIN, -129, 128, 255, 256, i32::MAX] {
-            assert!(
-                connection.execute_raw(&insert, &[Value::int32(integer)]).await.is_err(),
-                "out-of-range value {integer} was accepted"
-            );
+            for value in [Value::int32(integer), Value::int64(i64::from(integer))] {
+                let error = connection
+                    .execute_raw(&insert, &[value])
+                    .await
+                    .expect_err("overflow must be rejected");
+                assert!(matches!(error.kind(), ErrorKind::ValueOutOfRange { .. }), "{error:?}");
+            }
             let result = connection.query_raw(&select, &[]).await.unwrap();
             assert!(result.is_empty(), "out-of-range value {integer} inserted a row");
         }

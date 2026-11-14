@@ -426,6 +426,29 @@ impl ToSql for Value<'_> {
             return Err(unsupported_array().into());
         }
 
+        // R3 implements these SQL types as constrained integer domains. Check
+        // their catalog-defined ranges before encoding either Int32 or Int64.
+        if let Some(integer) = self.as_integer() {
+            let in_range = match ty {
+                &KingbaseType::MYSQL_INT1 => (-128..=127).contains(&integer),
+                &KingbaseType::MYSQL_INT3 | &KingbaseType::MYSQL_MEDIUMINT | &KingbaseType::MYSQL_MIDDLEINT => {
+                    (-8_388_608..=8_388_607).contains(&integer)
+                }
+                &KingbaseType::MYSQL_YEAR => integer == 0 || (1901..=2155).contains(&integer),
+                &KingbaseType::MYSQL_UNSIGNED_TINYINT => (0..=255).contains(&integer),
+                &KingbaseType::MYSQL_UNSIGNED_SMALLINT => (0..=65535).contains(&integer),
+                &KingbaseType::MYSQL_UNSIGNED_MEDIUMINT => (0..=16_777_215).contains(&integer),
+                _ => true,
+            };
+            if !in_range {
+                return Err(Error::builder(ErrorKind::value_out_of_range(format!(
+                    "Integer value '{integer}' is out of range for {ty}."
+                )))
+                .build()
+                .into());
+            }
+        }
+
         let res = match (&self.typed, ty) {
             (ValueType::Array(_) | ValueType::EnumArray(_, _), _) => {
                 unreachable!("array parameters are rejected above")
@@ -433,7 +456,7 @@ impl ToSql for Value<'_> {
             (ValueType::Int32(integer), &KingbaseType::INT2) => match integer {
                 Some(i) => {
                     let integer = i16::try_from(*i).map_err(|_| {
-                        let kind = ErrorKind::conversion(format!(
+                        let kind = ErrorKind::value_out_of_range(format!(
                             "Unable to fit integer value '{i}' into an INT2 (16-bit signed integer)."
                         ));
 
@@ -447,7 +470,7 @@ impl ToSql for Value<'_> {
             (ValueType::Int32(integer), &KingbaseType::MYSQL_TINYINT) => match integer {
                 Some(i) => {
                     let integer = i8::try_from(*i).map_err(|_| {
-                        let kind = ErrorKind::conversion(format!(
+                        let kind = ErrorKind::value_out_of_range(format!(
                             "Unable to fit integer value '{i}' into a TINYINT (8-bit signed integer)."
                         ));
 
@@ -465,7 +488,7 @@ impl ToSql for Value<'_> {
             (ValueType::Int32(integer), &KingbaseType::MYSQL_SYS_BIT) => integer.map(|integer| match integer {
                 0 => MySqlBit::from_bool(false).to_sql(ty, out),
                 1 => MySqlBit::from_bool(true).to_sql(ty, out),
-                _ => Err(Error::builder(ErrorKind::conversion(format!(
+                _ => Err(Error::builder(ErrorKind::value_out_of_range(format!(
                     "Unable to fit integer value '{integer}' into a BIT(1)."
                 )))
                 .build()
@@ -473,10 +496,46 @@ impl ToSql for Value<'_> {
             }),
             (ValueType::Int32(integer), &KingbaseType::INT4) => integer.map(|integer| integer.to_sql(ty, out)),
             (ValueType::Int32(integer), &KingbaseType::INT8) => integer.map(|integer| (integer as i64).to_sql(ty, out)),
+            (ValueType::Int64(integer), &KingbaseType::MYSQL_TINYINT) => match integer {
+                Some(i) => {
+                    let integer = i8::try_from(*i).map_err(|_| {
+                        Error::builder(ErrorKind::value_out_of_range(format!(
+                            "Unable to fit integer value '{i}' into a TINYINT (8-bit signed integer)."
+                        )))
+                        .build()
+                    })?;
+                    Some(integer.to_sql(ty, out))
+                }
+                None => None,
+            },
+            // These MySQL catalog types use a four-byte integer payload even
+            // when Prisma's query engine supplies the value as Int64.
+            (
+                ValueType::Int64(integer),
+                &KingbaseType::MYSQL_INT1
+                | &KingbaseType::MYSQL_INT3
+                | &KingbaseType::MYSQL_MEDIUMINT
+                | &KingbaseType::MYSQL_MIDDLEINT
+                | &KingbaseType::MYSQL_YEAR
+                | &KingbaseType::MYSQL_UNSIGNED_TINYINT
+                | &KingbaseType::MYSQL_UNSIGNED_SMALLINT
+                | &KingbaseType::MYSQL_UNSIGNED_MEDIUMINT,
+            ) => match integer {
+                Some(i) => {
+                    let integer = i32::try_from(*i).map_err(|_| {
+                        Error::builder(ErrorKind::value_out_of_range(format!(
+                            "Unable to fit integer value '{i}' into a 32-bit integer parameter for {ty}."
+                        )))
+                        .build()
+                    })?;
+                    Some(integer.to_sql(ty, out))
+                }
+                None => None,
+            },
             (ValueType::Int64(integer), &KingbaseType::INT2) => match integer {
                 Some(i) => {
                     let integer = i16::try_from(*i).map_err(|_| {
-                        let kind = ErrorKind::conversion(format!(
+                        let kind = ErrorKind::value_out_of_range(format!(
                             "Unable to fit integer value '{i}' into an INT2 (16-bit signed integer)."
                         ));
 
@@ -490,7 +549,7 @@ impl ToSql for Value<'_> {
             (ValueType::Int64(integer), &KingbaseType::INT4) => match integer {
                 Some(i) => {
                     let integer = i32::try_from(*i).map_err(|_| {
-                        let kind = ErrorKind::conversion(format!(
+                        let kind = ErrorKind::value_out_of_range(format!(
                             "Unable to fit integer value '{i}' into an INT4 (32-bit signed integer)."
                         ));
 
@@ -862,6 +921,105 @@ mod tests {
     use super::*;
 
     #[test]
+    fn int64_mysql_parameters_use_the_target_integer_codec() {
+        for (ty, values, width) in [
+            (KingbaseType::MYSQL_TINYINT, vec![-128_i64, -1, 0, 127], 1),
+            (KingbaseType::MYSQL_INT1, vec![-128, -1, 0, 127], 4),
+            (KingbaseType::MYSQL_INT3, vec![-8388608, -1, 0, 8388607], 4),
+            (KingbaseType::MYSQL_MEDIUMINT, vec![-8388608, -1, 0, 8388607], 4),
+            (KingbaseType::MYSQL_MIDDLEINT, vec![-8388608, -1, 0, 8388607], 4),
+            (KingbaseType::MYSQL_YEAR, vec![0, 1901, 2000, 2155], 4),
+            (KingbaseType::MYSQL_UNSIGNED_TINYINT, vec![0, 255], 4),
+            (KingbaseType::MYSQL_UNSIGNED_SMALLINT, vec![0, 65535], 4),
+            (KingbaseType::MYSQL_UNSIGNED_MEDIUMINT, vec![0, 16777215], 4),
+        ] {
+            for integer in values {
+                let mut buffer = BytesMut::new();
+                assert!(matches!(
+                    Value::int64(integer).to_sql_checked(&ty, &mut buffer).unwrap(),
+                    IsNull::No
+                ));
+                assert_eq!(buffer.len(), width);
+                let decoded = if width == 1 {
+                    i8::from_sql(&ty, &buffer).unwrap() as i64
+                } else {
+                    i32::from_sql(&ty, &buffer).unwrap() as i64
+                };
+                assert_eq!(decoded, integer);
+            }
+            let mut buffer = BytesMut::new();
+            assert!(matches!(
+                Value::null_int64().to_sql_checked(&ty, &mut buffer).unwrap(),
+                IsNull::Yes
+            ));
+            assert!(buffer.is_empty());
+        }
+    }
+
+    #[test]
+    fn mysql_integer_domain_parameters_reject_domain_range_overflow() {
+        for (ty, values) in [
+            (KingbaseType::MYSQL_INT1, vec![-129, 128]),
+            (KingbaseType::MYSQL_INT3, vec![-8_388_609, 8_388_608]),
+            (KingbaseType::MYSQL_MEDIUMINT, vec![-8_388_609, 8_388_608]),
+            (KingbaseType::MYSQL_MIDDLEINT, vec![-8_388_609, 8_388_608]),
+            (KingbaseType::MYSQL_YEAR, vec![-1, 1, 1900, 2156]),
+            (KingbaseType::MYSQL_UNSIGNED_TINYINT, vec![-1, 256]),
+            (KingbaseType::MYSQL_UNSIGNED_SMALLINT, vec![-1, 65_536]),
+            (KingbaseType::MYSQL_UNSIGNED_MEDIUMINT, vec![-1, 16_777_216]),
+        ] {
+            for integer in values {
+                for value in [Value::int32(integer), Value::int64(i64::from(integer))] {
+                    let mut buffer = BytesMut::new();
+                    let error = value
+                        .to_sql_checked(&ty, &mut buffer)
+                        .err()
+                        .expect("domain overflow must fail");
+                    assert!(matches!(
+                        error.downcast_ref::<Error>().unwrap().kind(),
+                        ErrorKind::ValueOutOfRange { .. }
+                    ));
+                    assert!(buffer.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn int64_mysql_integer_parameters_reject_wire_width_overflow() {
+        for (ty, values) in [
+            (
+                KingbaseType::MYSQL_TINYINT,
+                vec![i64::MIN, -129, 128, 255, 256, i64::MAX],
+            ),
+            (
+                KingbaseType::MYSQL_INT1,
+                vec![i64::MIN, i32::MIN as i64 - 1, i32::MAX as i64 + 1, i64::MAX],
+            ),
+            (KingbaseType::MYSQL_INT3, vec![i64::MIN, i64::MAX]),
+            (KingbaseType::MYSQL_MEDIUMINT, vec![i64::MIN, i64::MAX]),
+            (KingbaseType::MYSQL_MIDDLEINT, vec![i64::MIN, i64::MAX]),
+            (KingbaseType::MYSQL_YEAR, vec![i64::MIN, i64::MAX]),
+            (KingbaseType::MYSQL_UNSIGNED_TINYINT, vec![i64::MIN, i64::MAX]),
+            (KingbaseType::MYSQL_UNSIGNED_SMALLINT, vec![i64::MIN, i64::MAX]),
+            (KingbaseType::MYSQL_UNSIGNED_MEDIUMINT, vec![i64::MIN, i64::MAX]),
+        ] {
+            for integer in values {
+                let mut buffer = BytesMut::new();
+                let error = Value::int64(integer)
+                    .to_sql_checked(&ty, &mut buffer)
+                    .err()
+                    .expect("overflow must fail before encoding");
+                assert!(matches!(
+                    error.downcast_ref::<Error>().unwrap().kind(),
+                    ErrorKind::ValueOutOfRange { .. }
+                ));
+                assert!(buffer.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn mysql_tinyint_parameters_preserve_values_and_null() {
         for integer in [-128, -1, 0, 1, 127] {
             let mut buffer = BytesMut::new();
@@ -894,7 +1052,7 @@ mod tests {
                 .err()
                 .expect("out-of-range TINYINT parameter must be rejected");
             let error = error.downcast_ref::<Error>().unwrap();
-            assert!(matches!(error.kind(), ErrorKind::ConversionError(_)));
+            assert!(matches!(error.kind(), ErrorKind::ValueOutOfRange { .. }));
             assert!(buffer.is_empty(), "out-of-range value {integer} wrote a payload");
         }
     }

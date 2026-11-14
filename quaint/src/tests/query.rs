@@ -3805,7 +3805,7 @@ async fn json_aggregation_on_kingbase_oracle(api: &mut dyn TestApi) -> crate::Re
     assert_eq!(row["items"].as_json(), Some(&serde_json::json!([{ "id": 1 }])));
     assert_eq!(
         row["metadata"].as_json(),
-        Some(&serde_json::json!({ "mode": "oracle", "amount": amount, "large": i64::MAX.to_string() }))
+        Some(&serde_json::json!({ "mode": "oracle", "amount": amount, "large": i64::MAX }))
     );
 
     api.conn()

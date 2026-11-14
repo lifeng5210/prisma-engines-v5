@@ -29,6 +29,10 @@ impl From<kingbase_tokio_postgres::error::Error> for Error {
             return KingbaseError::from(db_error).into();
         }
 
+        if let Some(parameter_error) = try_extracting_parameter_error(&e) {
+            return parameter_error;
+        }
+
         if let Some(tls_error) = try_extracting_tls_error(&e) {
             return tls_error;
         }
@@ -91,6 +95,27 @@ impl From<kingbase_tokio_postgres::error::Error> for Error {
             }
         }
     }
+}
+
+/// The driver wraps errors returned by parameter codecs. Preserve Quaint's
+/// error classification so integer overflows retain their user-facing code.
+fn try_extracting_parameter_error(err: &kingbase_tokio_postgres::error::Error) -> Option<Error> {
+    use std::error::Error as _;
+
+    let source = err.source()?.downcast_ref::<Error>()?;
+    let kind = match source.kind() {
+        ErrorKind::ValueOutOfRange { message } => ErrorKind::value_out_of_range(message.clone()),
+        ErrorKind::ConversionError(message) => ErrorKind::conversion(message.clone()),
+        _ => return None,
+    };
+    let mut builder = Error::builder(kind);
+    if let Some(code) = source.original_code() {
+        builder.set_original_code(code);
+    }
+    if let Some(message) = source.original_message() {
+        builder.set_original_message(message);
+    }
+    Some(builder.build())
 }
 
 fn try_extracting_uuid_error(err: &kingbase_tokio_postgres::error::Error) -> Option<Error> {

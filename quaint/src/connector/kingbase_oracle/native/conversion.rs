@@ -213,6 +213,7 @@ pub(crate) fn params_to_types(params: &[Value<'_>]) -> Vec<Type> {
             // zone. JSON SQL/JSON functions in Kingbase operate on JSONB.
             match param.native_column_type_name() {
                 Some("TIMESTAMPTZ") => return Type::TIMESTAMPTZ,
+                Some("RAW_DATETIME") => return Type::UNKNOWN,
                 // R2 represents LOCAL TIME ZONE columns as plain TIMESTAMP.
                 // Match the decoder's UTC wall-clock convention instead of
                 // converting a TIMESTAMPTZ parameter in the session time zone.
@@ -378,6 +379,9 @@ impl ToSql for OracleParam<'_, '_> {
             ValueType::Json(value) => value.as_ref().map(|value| value.to_sql(ty, out)),
             ValueType::Xml(value) => value.as_ref().map(|value| value.as_ref().to_sql(ty, out)),
             ValueType::Uuid(value) => value.map(|value| value.to_sql(ty, out)),
+            ValueType::DateTime(value) if matches!(*ty, Type::TEXT | Type::VARCHAR) => {
+                value.map(|value| value.to_rfc3339().to_sql(ty, out))
+            }
             ValueType::DateTime(value) if ty == &Type::TIMESTAMPTZ => value.map(|value| value.to_sql(ty, out)),
             ValueType::DateTime(value) => value.map(|value| value.naive_utc().to_sql(ty, out)),
             ValueType::Date(value) => value.map(|value| value.to_sql(ty, out)),
@@ -437,6 +441,28 @@ mod tests {
             );
         }
         assert_eq!(params_to_types(&[Value::null_datetime()]), vec![Type::UNKNOWN]);
+    }
+
+    #[test]
+    fn raw_datetime_parameters_use_inferred_types_without_changing_the_instant() {
+        let instant = Utc.with_ymd_and_hms(1900, 10, 10, 1, 10, 10).unwrap();
+        let value = Value::datetime(instant).with_native_column_type(Some("RAW_DATETIME"));
+        assert_eq!(params_to_types(&[value.clone()]), vec![Type::UNKNOWN]);
+        for ty in [Type::TIMESTAMP, Type::TIMESTAMPTZ, Type::TEXT, Type::VARCHAR] {
+            let mut buffer = BytesMut::new();
+            assert!(matches!(
+                OracleParam(&value).to_sql(&ty, &mut buffer).unwrap(),
+                IsNull::No
+            ));
+            if matches!(ty, Type::TEXT | Type::VARCHAR) {
+                assert_eq!(std::str::from_utf8(&buffer).unwrap(), instant.to_rfc3339());
+            } else {
+                assert_eq!(
+                    chrono::NaiveDateTime::from_sql(&Type::TIMESTAMP, &buffer).unwrap(),
+                    instant.naive_utc()
+                );
+            }
+        }
     }
 
     #[test]
