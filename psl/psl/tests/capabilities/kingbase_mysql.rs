@@ -200,11 +200,16 @@ fn fulltext_uses_v5_capability_names() {
     for capability in [
         psl::datamodel_connector::ConnectorCapability::SqlQueryRaw,
         psl::datamodel_connector::ConnectorCapability::FullTextSearch,
-        psl::datamodel_connector::ConnectorCapability::FullTextSearchWithIndex,
+        psl::datamodel_connector::ConnectorCapability::FullTextSearchWithoutIndex,
+        psl::datamodel_connector::ConnectorCapability::FullTextIndex,
         psl::datamodel_connector::ConnectorCapability::CreateSkipDuplicates,
     ] {
         assert!(psl::builtin_connectors::has_capability(connector, capability));
     }
+    assert!(!psl::builtin_connectors::has_capability(
+        connector,
+        psl::datamodel_connector::ConnectorCapability::FullTextSearchWithIndex
+    ));
     assert!(!psl::builtin_connectors::has_capability(
         connector,
         psl::datamodel_connector::ConnectorCapability::ScalarLists

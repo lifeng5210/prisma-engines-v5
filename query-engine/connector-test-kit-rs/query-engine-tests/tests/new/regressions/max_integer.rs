@@ -165,15 +165,41 @@ mod max_integer {
     // ```
     #[connector_test(exclude(MongoDb, MySql(5.6), Sqlite("cfd1")))]
     async fn unfitted_int_should_fail(runner: Runner) -> TestResult<()> {
+        let (overflow_max, overflow_min) = if matches!(runner.connector_version(), ConnectorVersion::KingbaseOracle(_))
+        {
+            // Oracle's default Int maps to NUMBER(10, 0), not a 32-bit integer.
+            for (id, value) in [
+                (2, I32_OVERFLOW_MAX),
+                (3, I32_OVERFLOW_MIN),
+                (4, 9_999_999_999_i64),
+                (5, -9_999_999_999_i64),
+            ] {
+                let result = runner
+                    .query(format!(
+                        "mutation {{ createOneTest(data: {{ id: {id}, int: {value} }}) {{ id int }} }}"
+                    ))
+                    .await?;
+                result.assert_success();
+                assert_eq!(
+                    result.to_json_value()["data"]["createOneTest"]["int"],
+                    serde_json::json!(value)
+                );
+            }
+
+            (10_000_000_000_i64, -10_000_000_000_i64)
+        } else {
+            (I32_OVERFLOW_MAX, I32_OVERFLOW_MIN)
+        };
+
         assert_error!(
             runner,
-            format!("mutation {{ createOneTest(data: {{ id: 1, int: {I32_OVERFLOW_MAX} }}) {{ id int }} }}"),
+            format!("mutation {{ createOneTest(data: {{ id: 1, int: {overflow_max} }}) {{ id int }} }}"),
             0
         );
 
         assert_error!(
             runner,
-            format!("mutation {{ createOneTest(data: {{ id: 1, int: {I32_OVERFLOW_MIN} }}) {{ id int }} }}"),
+            format!("mutation {{ createOneTest(data: {{ id: 1, int: {overflow_min} }}) {{ id int }} }}"),
             0
         );
 
@@ -863,7 +889,7 @@ mod float_serialization_issues {
                 // Succeeds because the JSON protocol lifts some limitation of the GraphQL parser.
                 insta::assert_snapshot!(
                   res.to_string(),
-                  @r###"{"data":{"createOneTest":{"id":1,"float":1e20}}}"###
+                  @r###"{"data":{"createOneTest":{"id":1,"float":1e+20}}}"###
                 );
             }
         }

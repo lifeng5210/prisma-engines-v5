@@ -74,3 +74,24 @@ crate::native_type_definition! {
     Uuid -> String,
     Xml -> String,
 }
+
+// SQL DECIMAL is reported as NUMBER by the catalog, so keep one internal type
+// for validation, rendering, and migration comparison.
+pub(crate) static CONSTRUCTORS_WITH_ALIASES: once_cell::sync::Lazy<Vec<NativeTypeConstructor>> =
+    once_cell::sync::Lazy::new(|| {
+        CONSTRUCTORS
+            .iter()
+            .map(|constructor| NativeTypeConstructor {
+                name: constructor.name,
+                number_of_args: constructor.number_of_args,
+                number_of_optional_args: constructor.number_of_optional_args,
+                prisma_types: constructor.prisma_types,
+            })
+            .chain(std::iter::once(NativeTypeConstructor {
+                name: "Decimal",
+                number_of_args: 0,
+                number_of_optional_args: 2,
+                prisma_types: &[crate::parser_database::ScalarType::Decimal],
+            }))
+            .collect()
+    });

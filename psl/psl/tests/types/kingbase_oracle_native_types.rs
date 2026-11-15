@@ -467,7 +467,7 @@ fn all_native_types_use_v5_constructors() {
     let connector = psl::builtin_connectors::KINGBASE_ORACLE;
     for constructor in connector.available_native_type_constructors() {
         let args = match constructor.name {
-            "Number" => vec!["20", "4"],
+            "Number" | "Decimal" => vec!["20", "4"],
             "Float" => vec!["53"],
             "Char" | "VarChar2" | "CharByte" | "VarChar2Byte" | "NChar" | "NVarChar2" => vec!["32"],
             "Timestamp" | "TimestampTz" | "TimestampLocalTz" => vec!["3"],
@@ -475,7 +475,14 @@ fn all_native_types_use_v5_constructors() {
         };
         let native = native_type(connector, constructor.name, &args);
         let (name, parsed_args) = connector.native_type_to_parts(&native);
-        assert_eq!(name, constructor.name);
+        assert_eq!(
+            name,
+            if constructor.name == "Decimal" {
+                "Number"
+            } else {
+                constructor.name
+            }
+        );
         assert_eq!(parsed_args, args);
         assert!(constructor
             .prisma_types
@@ -644,4 +651,64 @@ fn additional_native_types_reject_missing_arguments_and_wrong_scalar_types() {
     ] {
         parse_unwrap_err(&format!("datasource db {{\n provider = \"{PROVIDER}\"\n url = \"kingbase-oracle://localhost/prisma\"\n}}\nmodel Item {{\n id Int @id\n {field}\n}}"));
     }
+}
+
+#[test]
+fn decimal_alias_uses_number_arguments_and_canonical_native_type() {
+    for args in [
+        vec![],
+        vec!["10"],
+        vec!["10", "0"],
+        vec!["12", "4"],
+        vec!["2", "3"],
+        vec!["38", "1000"],
+    ] {
+        let declaration = if args.is_empty() {
+            "Decimal".to_owned()
+        } else {
+            format!("Decimal({})", args.join(","))
+        };
+        valid(
+            PROVIDER,
+            &format!("model Item {{\n id Int @id\n value Decimal @db.{declaration}\n}}"),
+            "",
+        );
+        let alias = native_type(KINGBASE_ORACLE, "Decimal", &args);
+        let number = native_type(KINGBASE_ORACLE, "Number", &args);
+        assert_eq!(
+            alias.downcast_ref::<KingbaseOracleType>(),
+            number.downcast_ref::<KingbaseOracleType>()
+        );
+        assert_eq!(KINGBASE_ORACLE.native_type_to_parts(&alias).0, "Number");
+    }
+}
+
+#[test]
+fn decimal_alias_reuses_number_validation_and_rejects_incompatible_fields() {
+    for args in ["0", "39", "0,2", "39,2"] {
+        invalid(
+            PROVIDER,
+            &format!("model Item {{\n id Int @id\n value Decimal @db.Decimal({args})\n}}"),
+            "",
+            "Precision must be between 1 and 38",
+        );
+    }
+    for (native, error) in [
+        ("Decimal(10,1001)", "Scale must be between 0 and 1000"),
+        ("Decimal(10,-1)", "Negative NUMBER scale is not supported"),
+        ("Decimal(1,2,3)", "optional arguments"),
+    ] {
+        invalid(
+            PROVIDER,
+            &format!("model Item {{\n id Int @id\n value Decimal @db.{native}\n}}"),
+            "",
+            error,
+        );
+    }
+    invalid(
+        PROVIDER,
+        "model Item {\n id Int @id\n value String @db.Decimal(10,2)\n}",
+        "",
+        "not compatible with declared field type String",
+    );
 }

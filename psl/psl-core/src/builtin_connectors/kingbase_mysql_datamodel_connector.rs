@@ -38,7 +38,7 @@ pub const CAPABILITIES: ConnectorCapabilities = enumflags2::make_bitflags!(Conne
     AdvancedJsonNullability |
     FullTextIndex |
     FullTextSearch |
-    FullTextSearchWithIndex |
+    FullTextSearchWithoutIndex |
     MultipleFullTextAttributesPerModel |
     ImplicitManyToManyRelation |
     DecimalType |
