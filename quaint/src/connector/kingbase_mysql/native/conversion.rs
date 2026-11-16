@@ -723,6 +723,15 @@ impl ToSql for Value<'_> {
                 out.extend_from_slice(bytes.as_ref());
                 Ok(IsNull::No)
             }),
+            // BIT comparisons may resolve to the numeric-text overload in KES.
+            (ValueType::Bytes(bytes), &KingbaseType::TEXT) if self.native_column_type_name() == Some("BIT") => {
+                bytes.as_ref().map(|bytes| {
+                    mysql_bit_from_bytes(bytes, self.native_column_type.as_ref())?
+                        .to_u64()
+                        .to_string()
+                        .to_sql(ty, out)
+                })
+            }
             (ValueType::Bytes(bytes), &KingbaseType::MYSQL_SYS_BIT) => bytes.as_ref().map(|bytes| {
                 let bit = mysql_bit_from_bytes(bytes, self.native_column_type.as_ref())?;
                 bit.to_sql(ty, out)
@@ -732,6 +741,9 @@ impl ToSql for Value<'_> {
                 out.extend_from_slice(string.as_bytes());
                 Ok(IsNull::No)
             }),
+            (ValueType::Boolean(boo), &KingbaseType::TEXT) => {
+                boo.map(|boo| (if boo { "1" } else { "0" }).to_sql(ty, out))
+            }
             (ValueType::Boolean(boo), &KingbaseType::MYSQL_TINYINT) => {
                 boo.map(|boo| (if boo { 1_i8 } else { 0_i8 }).to_sql(ty, out))
             }
@@ -1204,6 +1216,38 @@ mod tests {
                 .to_sql(&KingbaseType::MYSQL_SYS_BIT, &mut BytesMut::new())
                 .is_err());
         }
+    }
+
+    #[test]
+    fn mysql_bit_text_parameters_use_decimal_values_and_validate_width() {
+        for value in [false, true] {
+            let mut buffer = BytesMut::new();
+            Value::boolean(value).to_sql(&KingbaseType::TEXT, &mut buffer).unwrap();
+            assert_eq!(&buffer[..], if value { b"1" } else { b"0" });
+        }
+        for width in [1, 7, 8, 9, 17, 64] {
+            let maximum = if width == 64 { u64::MAX } else { (1_u64 << width) - 1 };
+            for value in [0, 1, maximum / 2, maximum] {
+                let parameter = Value::bytes(value.to_be_bytes().to_vec())
+                    .with_native_column_type(Some(("BIT", Some(TypeDataLength::Constant(width)))));
+                let mut buffer = BytesMut::new();
+                parameter.to_sql(&KingbaseType::TEXT, &mut buffer).unwrap();
+                assert_eq!(&buffer[..], value.to_string().as_bytes());
+            }
+        }
+        let null = Value::null_bytes().with_native_column_type(Some(("BIT", Some(TypeDataLength::Constant(8)))));
+        assert!(matches!(
+            null.to_sql(&KingbaseType::TEXT, &mut BytesMut::new()).unwrap(),
+            IsNull::Yes
+        ));
+        let overflow =
+            Value::bytes(vec![0x80]).with_native_column_type(Some(("BIT", Some(TypeDataLength::Constant(7)))));
+        assert!(overflow.to_sql(&KingbaseType::TEXT, &mut BytesMut::new()).is_err());
+        let mut buffer = BytesMut::new();
+        Value::bytes(vec![0, 0xaa])
+            .to_sql(&KingbaseType::BYTEA, &mut buffer)
+            .unwrap();
+        assert_eq!(&buffer[..], &[0, 0xaa]);
     }
 
     #[test]

@@ -462,7 +462,8 @@ impl SqlFamily {
             #[cfg(feature = "postgresql")]
             SqlFamily::Postgres => 32766,
             #[cfg(feature = "kingbase-oracle")]
-            SqlFamily::KingbaseOracle => 32767,
+            // The v5 Oracle visitor binds OFFSET 0 in addition to filter values.
+            SqlFamily::KingbaseOracle => 32766,
             #[cfg(feature = "mysql")]
             SqlFamily::Mysql => 65535,
             #[cfg(feature = "sqlite")]
@@ -593,7 +594,23 @@ mod kingbase_oracle_tests {
         assert_eq!(info.dbname(), Some("prisma"));
         assert_eq!(info.schema_name(), "tenant");
         assert_eq!(info.port(), Some(54325));
-        assert_eq!(info.max_bind_values(), 32767);
+        assert_eq!(info.max_bind_values(), 32766);
         assert!(SqlFamily::scheme_is_supported("kingbase-oracle"));
+    }
+
+    #[test]
+    fn kingbase_oracle_bind_budget_leaves_room_for_default_offset() {
+        use crate::ast::{Column, Comparable, Select};
+        use crate::visitor::{KingbaseOracle, Visitor};
+
+        let info = ConnectionInfo::from_url("kingbase-oracle://user@localhost:54325/prisma").unwrap();
+        let ids: Vec<i32> = (0..info.max_bind_values() as i32).collect();
+        let query = Select::from_table("tag")
+            .column("id")
+            .so_that(Column::from("id").in_selection(ids))
+            .offset(0);
+        let (sql, params) = KingbaseOracle::build(query).unwrap();
+        assert_eq!(params.len(), i16::MAX as usize);
+        assert!(sql.ends_with("OFFSET $32767 ROWS"));
     }
 }

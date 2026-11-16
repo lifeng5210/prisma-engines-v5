@@ -327,32 +327,126 @@ impl KingbaseMysql {
         params: &[Value<'_>],
         types: Option<&[Type]>,
     ) -> crate::Result<Statement> {
-        let mut statement = self
-            .perform_io(self.client.prepare_typed(sql, types.unwrap_or_default()))
-            .await?;
-        if types.is_none() {
-            // AST numbers must not become text operands in JSON comparisons or
-            // SUM. Preserve concrete column types (BIT and temporal types in
-            // particular), and refine only numeric parameters inferred as TEXT.
-            let mut refined = statement.params().to_vec();
-            let mut changed = false;
-            for (parameter, typ) in params.iter().zip(&mut refined) {
-                if *typ != Type::TEXT || parameter.is_null() {
-                    continue;
+        let mut hints = types.unwrap_or_default().to_vec();
+        let mut infer_datetime = false;
+        for (parameter, hint) in params.iter().zip(&mut hints) {
+            if matches!(&parameter.typed, crate::ast::ValueType::DateTime(Some(_))) && *hint == Type::MYSQL_DATETIME {
+                // JavaScript Date also carries DATE and TIME query parameters.
+                *hint = Type::UNKNOWN;
+                infer_datetime = true;
+            }
+        }
+
+        // Failed type inference must not abort an interactive transaction before
+        // we can retry with the previous DATETIME hint.
+        let savepoint = (infer_datetime && self.transaction_active.load(Ordering::SeqCst))
+            .then(|| format!("prisma_datetime_prepare_{}", uuid::Uuid::new_v4().simple()));
+        if let Some(name) = &savepoint {
+            self.perform_io(self.client.simple_query(&format!("SAVEPOINT {name}")))
+                .await?;
+        }
+        let mut statement = loop {
+            match self.perform_io(self.client.prepare_typed(sql, &hints)).await {
+                Ok(statement) => break statement,
+                Err(error) => {
+                    if !infer_datetime || !matches!(error.original_code(), Some("42P18" | "42P08" | "42725")) {
+                        return Err(error);
+                    }
+                    // Indeterminate-parameter errors identify the unresolved $N,
+                    // even in localized messages. Keep other column-inferred types.
+                    let unresolved = (error.original_code() == Some("42P18"))
+                        .then(|| {
+                            error.original_message()?.split('$').skip(1).find_map(|tail| {
+                                tail.chars()
+                                    .take_while(char::is_ascii_digit)
+                                    .collect::<String>()
+                                    .parse::<usize>()
+                                    .ok()?
+                                    .checked_sub(1)
+                            })
+                        })
+                        .flatten();
+                    let mut fallback = hints.clone();
+                    for (index, (parameter, hint)) in params.iter().zip(&mut fallback).enumerate() {
+                        if matches!(&parameter.typed, crate::ast::ValueType::DateTime(Some(_)))
+                            && *hint == Type::UNKNOWN
+                            && unresolved.map_or(true, |unresolved| unresolved == index)
+                        {
+                            *hint = Type::MYSQL_DATETIME;
+                        }
+                    }
+                    if fallback == hints {
+                        return Err(error);
+                    }
+                    if let Some(name) = &savepoint {
+                        self.perform_io(self.client.simple_query(&format!("ROLLBACK TO SAVEPOINT {name}")))
+                            .await?;
+                    }
+                    hints = fallback;
                 }
-                *typ = match &parameter.typed {
-                    crate::ast::ValueType::Int32(_) => Type::INT4,
-                    crate::ast::ValueType::Int64(_) => Type::INT8,
-                    // MySQL evaluates FLOAT query parameters as doubles.
-                    crate::ast::ValueType::Float(_) | crate::ast::ValueType::Double(_) => Type::FLOAT8,
-                    crate::ast::ValueType::Numeric(_) => Type::NUMERIC,
-                    _ => continue,
+            }
+        };
+        if let Some(name) = &savepoint {
+            self.perform_io(self.client.simple_query(&format!("RELEASE SAVEPOINT {name}")))
+                .await?;
+        }
+
+        // Unconstrained or non-temporal contexts retain the previous DATETIME
+        // binding. Concrete temporal columns keep the database-inferred type.
+        let mut refined = statement.params().to_vec();
+        let mut changed = false;
+        for (index, (parameter, typ)) in params.iter().zip(&mut refined).enumerate() {
+            if parameter.is_null() {
+                continue;
+            }
+            let replacement =
+                if matches!(&parameter.typed, crate::ast::ValueType::DateTime(_))
+                    && types.and_then(|types| types.get(index)) == Some(&Type::MYSQL_DATETIME)
+                {
+                    if matches!(
+                        *typ,
+                        Type::DATE
+                            | Type::MYSQL_SYS_DATE
+                            | Type::TIME
+                            | Type::MYSQL_SYS_TIME
+                            | Type::TIMETZ
+                            | Type::TIMESTAMP
+                            | Type::TIMESTAMPTZ
+                            | Type::MYSQL_DATETIME
+                            | Type::MYSQL_SYS_TIMESTAMP
+                    ) {
+                        continue;
+                    }
+                    Type::MYSQL_DATETIME
+                } else if *typ == Type::TEXT && parameter.native_column_type.as_ref().is_some_and(|native| {
+                    native.name == "BIT"
+                        && match native.length {
+                            Some(crate::ast::TypeDataLength::Constant(width)) => width > 53,
+                            _ => {
+                                matches!(&parameter.typed, crate::ast::ValueType::Bytes(Some(bytes)) if bytes.len() > 6)
+                            }
+                        }
+                }) {
+                    // KES compares BIT against text through floating point, losing
+                    // precision above 2^53. Rebind wide BIT parameters exactly.
+                    Type::MYSQL_SYS_BIT
+                } else if types.is_none() && *typ == Type::TEXT {
+                    match &parameter.typed {
+                        crate::ast::ValueType::Int32(_) => Type::INT4,
+                        crate::ast::ValueType::Int64(_) => Type::INT8,
+                        // MySQL evaluates FLOAT query parameters as doubles.
+                        crate::ast::ValueType::Float(_) | crate::ast::ValueType::Double(_) => Type::FLOAT8,
+                        crate::ast::ValueType::Numeric(_) => Type::NUMERIC,
+                        _ => continue,
+                    }
+                } else {
+                    continue;
                 };
-                changed = true;
-            }
-            if changed {
-                statement = self.perform_io(self.client.prepare_typed(sql, &refined)).await?;
-            }
+            *typ = replacement;
+            changed = true;
+        }
+        if changed {
+            statement = self.perform_io(self.client.prepare_typed(sql, &refined)).await?;
         }
         for typ in statement
             .params()
@@ -812,6 +906,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn r3_bit_filters_encode_inferred_text_as_decimal_without_changing_writes() {
+        use crate::ast::TypeDataLength;
+
+        let connection = Quaint::new(CONN_STR.as_str()).await.unwrap();
+        connection.raw_cmd("BEGIN").await.unwrap();
+        let outcome = async {
+            for width in [1_u16, 7, 8, 9, 17, 64] {
+                let table = format!("r3_bit_filter_{}", uuid::Uuid::new_v4().simple());
+                connection
+                    .raw_cmd(&format!(
+                        "CREATE TEMPORARY TABLE `{table}` (id INT PRIMARY KEY, value BIT({width}))"
+                    ))
+                    .await?;
+                let maximum = if width == 64 { u64::MAX } else { (1_u64 << width) - 1 };
+                let mut numbers = vec![0, 1, maximum / 2, maximum - 1, maximum];
+                if width == 64 {
+                    numbers.extend([(1_u64 << 53) - 1, 1_u64 << 53, (1_u64 << 53) + 1]);
+                }
+                numbers.sort_unstable();
+                numbers.dedup();
+                for boolean in [false, true] {
+                    if boolean && width != 1 {
+                        continue;
+                    }
+                    let parameter = |number: Option<u64>| {
+                        let value = if boolean {
+                            number.map_or_else(Value::null_boolean, |number| Value::boolean(number != 0))
+                        } else {
+                            number.map_or_else(Value::null_bytes, |number| Value::bytes(number.to_be_bytes().to_vec()))
+                        };
+                        value.with_native_column_type(Some(("BIT", Some(TypeDataLength::Constant(width)))))
+                    };
+                    for (id, number) in numbers.iter().enumerate() {
+                        connection
+                            .execute_raw(
+                                &format!("INSERT INTO `{table}` VALUES (?, ?)"),
+                                &[Value::int32(id as i32), parameter(Some(*number))],
+                            )
+                            .await?;
+                    }
+                    for (id, number) in numbers.iter().enumerate() {
+                        let rows = connection
+                            .query_raw(
+                                &format!("SELECT id FROM `{table}` WHERE value = ? ORDER BY id"),
+                                &[parameter(Some(*number))],
+                            )
+                            .await?;
+                        assert_eq!(rows.len(), 1, "BIT({width}) {number}, boolean={boolean}");
+                        assert_eq!(rows.first().unwrap()[0].as_i32(), Some(id as i32));
+                    }
+                    let rows = connection
+                        .query_raw(
+                            &format!("SELECT id FROM `{table}` WHERE value IN (?, ?) ORDER BY id"),
+                            &[parameter(Some(0)), parameter(Some(maximum))],
+                        )
+                        .await?;
+                    assert_eq!(rows.len(), 2);
+                    assert_eq!(rows.first().unwrap()[0].as_i32(), Some(0));
+                    assert_eq!(
+                        rows.into_iter().last().unwrap()[0].as_i32(),
+                        Some(numbers.len() as i32 - 1)
+                    );
+                    let rows = connection
+                        .query_raw(
+                            &format!("SELECT id FROM `{table}` WHERE value <> ?"),
+                            &[parameter(Some(0))],
+                        )
+                        .await?;
+                    assert_eq!(rows.len(), numbers.len() - 1);
+                    connection
+                        .execute_raw(
+                            &format!("UPDATE `{table}` SET value = ? WHERE value = ?"),
+                            &[parameter(Some(maximum)), parameter(Some(0))],
+                        )
+                        .await?;
+                    let rows = connection
+                        .query_raw(
+                            &format!("SELECT id FROM `{table}` WHERE value = ? ORDER BY id"),
+                            &[parameter(Some(maximum))],
+                        )
+                        .await?;
+                    assert_eq!(rows.len(), 2);
+                    connection
+                        .execute_raw(&format!("INSERT INTO `{table}` VALUES (999, ?)"), &[parameter(None)])
+                        .await?;
+                    let rows = connection
+                        .query_raw(&format!("SELECT id FROM `{table}` WHERE value IS NULL"), &[])
+                        .await?;
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows.first().unwrap()[0].as_i32(), Some(999));
+                    connection.raw_cmd(&format!("DELETE FROM `{table}`")).await?;
+                }
+            }
+            Ok::<(), Error>(())
+        }
+        .await;
+        connection.raw_cmd("ROLLBACK").await.unwrap();
+        outcome.unwrap();
+    }
+
+    #[tokio::test]
     async fn logical_index_names_survive_unique_errors_and_transaction_rollback() {
         let namespace = format!("kb_error_{}", uuid::Uuid::new_v4().simple());
         let mut url: url::Url = CONN_STR.parse().unwrap();
@@ -1039,6 +1234,89 @@ mod tests {
             assert_eq!(row[0].as_f64(), expected);
             assert_eq!(row[0].is_null(), expected.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn typed_datetime_parameters_follow_temporal_columns_and_keep_datetime_fallback() {
+        let connection = Quaint::new(CONN_STR.as_str()).await.unwrap();
+        connection
+            .raw_cmd("CREATE TEMPORARY TABLE `typed_sql_temporal` (id INT, t TIME(6), d DATE, dt DATETIME(6))")
+            .await
+            .unwrap();
+        connection
+            .raw_cmd("INSERT INTO `typed_sql_temporal` VALUES (1, '14:37:36.123456', '2024-07-31', '2024-07-31 14:37:36.123456')")
+            .await
+            .unwrap();
+
+        let datetime = chrono::DateTime::parse_from_rfc3339("2024-07-31T14:37:36.123456Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let time = chrono::DateTime::parse_from_rfc3339("1970-01-01T14:37:36.123456Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        for (column, value) in [("t", time), ("d", datetime), ("dt", datetime)] {
+            let rows = connection
+                .query_raw_typed(
+                    &format!("SELECT id FROM `typed_sql_temporal` WHERE `{column}` = ?"),
+                    &[Value::datetime(value)],
+                )
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1, "{column} parameter did not match its column");
+            assert_eq!(rows.first().unwrap()[0].as_i32(), Some(1));
+        }
+
+        let rows = connection
+            .query_raw_typed("SELECT ? AS value", &[Value::datetime(datetime)])
+            .await
+            .unwrap();
+        assert_eq!(rows.first().unwrap()[0].as_datetime(), Some(datetime));
+
+        // Refining the unconstrained first parameter must preserve the inferred TIME type.
+        let rows = connection
+            .query_raw_typed(
+                "SELECT ? AS value FROM `typed_sql_temporal` WHERE t = ? AND d = ? AND dt = ? AND id = ?",
+                &[
+                    Value::datetime(datetime),
+                    Value::datetime(time),
+                    Value::datetime(datetime),
+                    Value::datetime(datetime),
+                    Value::int32(1),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.first().unwrap()[0].as_datetime(), Some(datetime));
+
+        let rows = connection
+            .query_raw_typed("SELECT ? + INTERVAL 1 DAY AS value", &[Value::datetime(datetime)])
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.first().unwrap()[0].as_datetime(),
+            Some(datetime + chrono::Duration::days(1))
+        );
+
+        let sql = "SELECT pg_typeof(?)::text AS value FROM `typed_sql_temporal` WHERE t = ?";
+        let parameters = [Value::datetime(datetime), Value::datetime(time)];
+        let rows = connection.query_raw_typed(sql, &parameters).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.first().unwrap()[0].as_str(), Some("datetime"));
+
+        let tx = connection.start_transaction(None).await.unwrap();
+        let rows = tx.query_raw_typed(sql, &parameters).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.first().unwrap()[0].as_str(), Some("datetime"));
+        assert_eq!(tx.query_raw("SELECT 1", &[]).await.unwrap().len(), 1);
+        tx.commit().await.unwrap();
+
+        let rows = connection
+            .query_raw_typed("SELECT CAST(? AS TIME) AS value", &[Value::null_datetime()])
+            .await
+            .unwrap();
+        assert!(rows.first().unwrap()[0].is_null());
     }
 
     #[tokio::test]
