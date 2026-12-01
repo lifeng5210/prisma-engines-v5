@@ -284,7 +284,7 @@ impl From<KingbaseError> for Error {
 
                 builder.build()
             }
-            "40001" => {
+            "40001" | "40P01" => {
                 let mut builder: crate::error::ErrorBuilder = Error::builder(ErrorKind::TransactionWriteConflict);
 
                 builder.set_original_code(value.code);
@@ -361,6 +361,30 @@ impl From<KingbaseError> for Error {
                 builder.set_original_message(message);
                 builder.build()
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deadlocks_and_serialization_failures_are_transaction_conflicts() {
+        for code in ["40P01", "40001"] {
+            let error: Error = KingbaseError {
+                code: code.into(),
+                message: "transaction conflict".into(),
+                severity: "ERROR".into(),
+                detail: None,
+                column: None,
+                constraint: None,
+                hint: None,
+            }
+            .into();
+            assert!(matches!(error.kind(), ErrorKind::TransactionWriteConflict));
+            assert_eq!(error.original_code(), Some(code));
+            assert_eq!(error.original_message(), Some("transaction conflict"));
         }
     }
 }

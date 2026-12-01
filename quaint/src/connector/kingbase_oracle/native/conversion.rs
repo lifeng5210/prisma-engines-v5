@@ -4,7 +4,7 @@ use crate::{
     ast::{Value, ValueType},
     error::{Error, ErrorKind},
 };
-use bigdecimal::{BigDecimal, FromPrimitive, ToPrimitive};
+use bigdecimal::{BigDecimal, FromPrimitive};
 use bytes::BytesMut;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use kingbase_postgres_types::{kingbase::OracleRowId, FromSql, IsNull, ToSql};
@@ -228,6 +228,11 @@ pub(crate) fn params_to_types(params: &[Value<'_>]) -> Vec<Type> {
                 Some("CHARBYTE") => return Type::ORACLE_BPCHARBYTE,
                 Some("VARCHAR2BYTE") => return Type::ORACLE_VARCHARBYTE,
                 Some("BINARYINTEGER") => return Type::INT4,
+                // Model Float values arrive as Numeric(BigDecimal). Binding
+                // these as NUMBER first rejects valid FLOAT8 values in Oracle
+                // mode (for example 1e200) before the column cast can run.
+                Some("FLOAT" | "BINARYDOUBLE") => return Type::FLOAT8,
+                Some("BINARYFLOAT") => return Type::FLOAT4,
                 _ => {}
             }
 
@@ -321,15 +326,25 @@ impl ToSql for OracleParam<'_, '_> {
                 .map(DecimalWrapper)
                 .map(|value| value.to_sql(ty, out)),
             ValueType::Numeric(value) if ty == &Type::FLOAT4 => value.as_ref().map(|value| {
-                let float = value.to_f32().filter(|value| value.is_finite()).ok_or_else(|| {
-                    Error::builder(ErrorKind::conversion("Decimal value is out of range for FLOAT4")).build()
-                })?;
+                let float = value
+                    .to_string()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|value| value.is_finite())
+                    .ok_or_else(|| {
+                        Error::builder(ErrorKind::conversion("Decimal value is out of range for FLOAT4")).build()
+                    })?;
                 float.to_sql(ty, out)
             }),
             ValueType::Numeric(value) if ty == &Type::FLOAT8 => value.as_ref().map(|value| {
-                let float = value.to_f64().filter(|value| value.is_finite()).ok_or_else(|| {
-                    Error::builder(ErrorKind::conversion("Decimal value is out of range for FLOAT8")).build()
-                })?;
+                let float = value
+                    .to_string()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|value| value.is_finite())
+                    .ok_or_else(|| {
+                        Error::builder(ErrorKind::conversion("Decimal value is out of range for FLOAT8")).build()
+                    })?;
                 float.to_sql(ty, out)
             }),
             ValueType::Numeric(value) => value
@@ -418,6 +433,25 @@ mod tests {
     use kingbase_postgres_types::{FromSql, IsNull, ToSql};
     use kingbase_tokio_postgres::types::Type;
 
+    #[test]
+    fn model_floating_columns_do_not_bind_large_values_as_number() {
+        for native in ["Float", "BinaryDouble"] {
+            for decimal in ["1e200", "-1e200"] {
+                let value = Value::numeric(decimal.parse().unwrap()).with_native_column_type(Some(native));
+                assert_eq!(params_to_types(&[value.clone()]), vec![Type::FLOAT8]);
+                let mut buffer = BytesMut::new();
+                OracleParam(&value).to_sql(&Type::FLOAT8, &mut buffer).unwrap();
+                assert_eq!(
+                    f64::from_sql(&Type::FLOAT8, &buffer).unwrap(),
+                    decimal.parse::<f64>().unwrap()
+                );
+            }
+        }
+        let single = Value::numeric("1.25".parse().unwrap()).with_native_column_type(Some("BinaryFloat"));
+        assert_eq!(params_to_types(&[single]), vec![Type::FLOAT4]);
+        let number = Value::numeric("1.25".parse().unwrap()).with_native_column_type(Some("Number"));
+        assert_eq!(params_to_types(&[number]), vec![Type::NUMERIC]);
+    }
     #[test]
     fn datetime_wire_types_preserve_raw_instants_and_model_wall_clock_types() {
         let instant = Utc.with_ymd_and_hms(2026, 1, 2, 0, 0, 0).unwrap();
