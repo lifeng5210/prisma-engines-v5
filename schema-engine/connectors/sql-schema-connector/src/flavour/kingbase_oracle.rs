@@ -489,7 +489,32 @@ where
         State::Connected(params, connection) => Box::pin(f(params, connection)),
         state @ State::WithParams(_) => Box::pin(async move {
             state
-                .try_connect(|params| Box::pin(async move { Connection::new(params.raw_url.clone()).await }))
+                .try_connect(|params| {
+                    Box::pin(async move {
+                        let mut connection = Connection::new(params.raw_url.clone()).await?;
+                        let schema_name = params.schema_name();
+                        let result = connection
+                            .query_raw(
+                                "SELECT EXISTS(SELECT 1 FROM sys_catalog.sys_namespace WHERE nspname = $1)",
+                                &[schema_name.into()],
+                            )
+                            .await?;
+
+                        if result
+                            .first()
+                            .and_then(|row| row.at(0).and_then(|value| value.as_bool()))
+                            != Some(true)
+                        {
+                            // Like the PostgreSQL connector, create the URL's target before
+                            // running unqualified DDL against its startup search_path.
+                            connection
+                                .raw_cmd(&format!("CREATE SCHEMA {}", quote_identifier(schema_name)))
+                                .await?;
+                        }
+
+                        Ok(connection)
+                    })
+                })
                 .await?;
             with_connection(state, f).await
         }),

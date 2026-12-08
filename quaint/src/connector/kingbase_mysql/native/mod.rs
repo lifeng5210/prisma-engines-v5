@@ -327,6 +327,7 @@ impl KingbaseMysql {
         params: &[Value<'_>],
         types: Option<&[Type]>,
     ) -> crate::Result<Statement> {
+        check_kingbase_parameter_count(sql, params.len(), true)?;
         let mut hints = types.unwrap_or_default().to_vec();
         let mut infer_datetime = false;
         for (parameter, hint) in params.iter().zip(&mut hints) {

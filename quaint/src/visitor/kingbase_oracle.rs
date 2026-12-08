@@ -324,6 +324,11 @@ impl<'a> Visitor<'a> for KingbaseOracle<'a> {
     }
 
     fn visit_limit_and_offset(&mut self, limit: Option<Value<'a>>, offset: Option<Value<'a>>) -> visitor::Result {
+        // The v5 query builder supplies OFFSET 0 even when pagination was not
+        // requested. It is a no-op and must not consume a bind parameter.
+        let offset =
+            offset.filter(|value| !matches!(&value.typed, ValueType::Int32(Some(0)) | ValueType::Int64(Some(0))));
+
         match (limit, offset) {
             (Some(limit), Some(offset)) => {
                 self.write(" OFFSET ")?;
@@ -859,6 +864,55 @@ mod tests {
             sql
         );
         assert_eq!(vec![Value::int64(2), Value::int64(10)], params);
+    }
+
+    #[test]
+    fn omits_zero_offset_without_changing_filter_parameters() {
+        for offset in [None, Some(0)] {
+            let mut query = Select::from_table("users").column("id").so_that("id".equals(7));
+            if let Some(offset) = offset {
+                query = query.offset(offset);
+            }
+            let (sql, params) = KingbaseOracle::build(query).unwrap();
+
+            assert_eq!("SELECT \"id\" FROM \"users\" WHERE \"id\" = $1", sql);
+            assert_eq!(vec![Value::int32(7)], params);
+        }
+    }
+
+    #[test]
+    fn preserves_fetch_when_zero_offset_is_omitted() {
+        for limit in [0, 10] {
+            let query = Select::from_table("users")
+                .column("id")
+                .so_that("id".equals(7))
+                .order_by("id")
+                .limit(limit)
+                .offset(0);
+            let (sql, params) = KingbaseOracle::build(query).unwrap();
+
+            assert_eq!(
+                "SELECT \"id\" FROM \"users\" WHERE \"id\" = $1 ORDER BY \"id\" FETCH FIRST $2 ROWS ONLY",
+                sql
+            );
+            assert_eq!(vec![Value::int32(7), Value::int64(limit as i64)], params);
+        }
+    }
+
+    #[test]
+    fn preserves_offset_only_pagination_and_parameter_order() {
+        let query = Select::from_table("users")
+            .column("id")
+            .so_that("id".equals(7))
+            .order_by("id")
+            .offset(2);
+        let (sql, params) = KingbaseOracle::build(query).unwrap();
+
+        assert_eq!(
+            "SELECT \"id\" FROM \"users\" WHERE \"id\" = $1 ORDER BY \"id\" OFFSET $2 ROWS",
+            sql
+        );
+        assert_eq!(vec![Value::int32(7), Value::int64(2)], params);
     }
 
     #[test]

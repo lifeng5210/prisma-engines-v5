@@ -273,6 +273,7 @@ impl KingbaseOracle {
 
     async fn query_raw_impl(&self, sql: &str, params: &[Value<'_>], types: &[Type]) -> crate::Result<ResultSet> {
         Self::check_bind_variables_len(params)?;
+        check_kingbase_parameter_count(sql, params.len(), false)?;
 
         let statement = self.perform_io(self.client.prepare_typed(sql, types)).await?;
         if statement.params().len() != params.len() {
@@ -311,6 +312,7 @@ impl KingbaseOracle {
 
     async fn execute_raw_impl(&self, sql: &str, params: &[Value<'_>], types: &[Type]) -> crate::Result<u64> {
         Self::check_bind_variables_len(params)?;
+        check_kingbase_parameter_count(sql, params.len(), false)?;
 
         let statement = self.perform_io(self.client.prepare_typed(sql, types)).await?;
         if statement.params().len() != params.len() {

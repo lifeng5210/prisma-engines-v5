@@ -108,6 +108,49 @@ fn oracle_schema_case_url_default_namespace_roundtrips(api: TestApi) {
 }
 
 #[test_connector(tags(KingbaseOracle))]
+fn oracle_schema_push_creates_missing_url_namespace(api: TestApi) {
+    let namespace = "automatic_target";
+    let exists = api
+        .query_raw(
+            "SELECT EXISTS(SELECT 1 FROM sys_catalog.sys_namespace WHERE nspname = $1)",
+            &[namespace.into()],
+        )
+        .into_single()
+        .unwrap();
+    assert_eq!(exists.at(0).unwrap().as_bool(), Some(false));
+
+    let mut url: url::Url = api.connection_string().parse().unwrap();
+    url.query_pairs_mut().append_pair("schema", namespace);
+    let schema = api.datamodel_with_provider(
+        r#"
+        model UrlItem {
+            id Int @id
+        }
+        "#,
+    );
+    let mut engine = api.new_engine_with_connection_strings(url.to_string(), None);
+    engine
+        .schema_push(&schema)
+        .send()
+        .assert_green()
+        .assert_has_executed_steps();
+    api.raw_cmd(r#"INSERT INTO "automatic_target"."UrlItem" VALUES (7)"#);
+    drop(engine);
+
+    // A fresh connection must reuse the existing namespace and preserve its data.
+    let mut engine = api.new_engine_with_connection_strings(url.to_string(), None);
+    engine.schema_push(&schema).send().assert_green().assert_no_steps();
+    let row = api
+        .query_raw(
+            r#"SELECT CAST(id AS BIGINT) AS id FROM "automatic_target"."UrlItem""#,
+            &[],
+        )
+        .into_single()
+        .unwrap();
+    assert_eq!(row.get("id").unwrap().as_integer(), Some(7));
+}
+
+#[test_connector(tags(KingbaseOracle))]
 fn oracle_repair_migration_lock_excludes_other_connections(api: TestApi) {
     use quaint::{prelude::Queryable, single::Quaint};
     use schema_core::schema_connector::{ConnectorParams, SchemaConnector};

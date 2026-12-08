@@ -16,6 +16,54 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use quaint::ast::*;
 use query_structure::*;
 
+// v5 normally budgets only the values in the largest IN filter. Oracle's
+// additional predicates and pagination also bind values, so include the actual
+// rendered parameter count before deciding whether that filter must be split.
+#[cfg(feature = "kingbase-oracle")]
+fn read_batch_size(
+    model: &Model,
+    args: &QueryArguments,
+    selected_fields: &FieldSelection,
+    ctx: &Context<'_>,
+) -> crate::Result<Option<usize>> {
+    if ctx.is_kingbase_oracle() {
+        use quaint::visitor::{KingbaseOracle, Visitor};
+
+        fn largest_filter(filter: &Filter) -> usize {
+            match filter {
+                Filter::Scalar(filter) => filter.len(),
+                Filter::And(filters) | Filter::Or(filters) => filters.iter().map(largest_filter).max().unwrap_or(0),
+                _ => 0,
+            }
+        }
+
+        if let Some(limit) = ctx.max_bind_values {
+            let query = read::get_records(
+                model,
+                ModelProjection::from(selected_fields)
+                    .as_columns(ctx)
+                    .mark_all_selected(),
+                selected_fields.virtuals(),
+                args.clone(),
+                ctx,
+            );
+            let (_, params) = KingbaseOracle::build(query)?;
+            if params.len() > limit {
+                let filter_size = args.filter.as_ref().map(largest_filter).unwrap_or(0);
+                let remaining = limit.saturating_sub(params.len().saturating_sub(filter_size));
+                if remaining == 0 || !args.should_batch(remaining) {
+                    return Err(SqlError::QueryParameterLimitExceeded(
+                        "The query exceeds the parameter limit and cannot be split into smaller IN filters.".into(),
+                    ));
+                }
+                return Ok(Some(remaining));
+            }
+        }
+    }
+
+    Ok(ctx.max_bind_values)
+}
+
 pub(crate) async fn get_single_record(
     conn: &dyn Queryable,
     model: &Model,
@@ -176,6 +224,17 @@ async fn get_many_records_joins(
 
     let query = query_builder::select::SelectBuilder::build(query_arguments.clone(), &selected_fields, ctx);
 
+    #[cfg(feature = "kingbase-oracle")]
+    if ctx.is_kingbase_oracle() {
+        use quaint::visitor::{KingbaseOracle, Visitor};
+        let (_, params) = KingbaseOracle::build(query.clone())?;
+        if ctx.max_bind_values.is_some_and(|limit| params.len() > limit) {
+            return Err(SqlError::QueryParameterLimitExceeded(
+                "Joined queries cannot be split into multiple queries.".into(),
+            ));
+        }
+    }
+
     for item in conn.filter(query.into(), meta.as_slice(), ctx).await?.into_iter() {
         let mut record = Record::from(item);
 
@@ -217,7 +276,11 @@ async fn get_many_records_wo_joins(
     // Todo: This can't work for all cases. Cursor-based pagination will not work, because it relies on the ordering
     // to determine the right queries to fire, and will default to incorrect orderings if no ordering is found.
     // The should_batch has been adjusted to reflect that as a band-aid, but deeper investigation is necessary.
-    match ctx.max_bind_values {
+    #[cfg(feature = "kingbase-oracle")]
+    let batch_size = read_batch_size(model, &query_arguments, &selected_fields, ctx)?;
+    #[cfg(not(feature = "kingbase-oracle"))]
+    let batch_size = ctx.max_bind_values;
+    match batch_size {
         Some(chunk_size) if query_arguments.should_batch(chunk_size) => {
             if query_arguments.has_unbatchable_ordering() {
                 return Err(SqlError::QueryParameterLimitExceeded(
@@ -235,6 +298,18 @@ async fn get_many_records_wo_joins(
 
             // We don't need to order in the database due to us ordering in this function.
             let order = std::mem::take(&mut query_arguments.order_by);
+
+            // Apply pagination once after merging Oracle's batches. Applying
+            // OFFSET/FETCH independently to each batch drops or duplicates rows.
+            let oracle_pagination = ctx.is_kingbase_oracle().then(|| {
+                let skip = (!query_arguments.ignore_skip).then_some(query_arguments.skip).flatten();
+                let take = (!query_arguments.ignore_take)
+                    .then_some(query_arguments.take_abs())
+                    .flatten();
+                query_arguments.ignore_skip = true;
+                query_arguments.ignore_take = true;
+                (skip.unwrap_or(0) as usize, take.map(|take| take as usize))
+            });
 
             let batches = query_arguments.batched(chunk_size);
             let mut futures = FuturesUnordered::new();
@@ -261,6 +336,13 @@ async fn get_many_records_wo_joins(
 
             if !order.is_empty() {
                 records.order_by(&order, reversed)
+            }
+
+            if let Some((skip, take)) = oracle_pagination {
+                records.records.drain(..skip.min(records.records.len()));
+                if let Some(take) = take {
+                    records.records.truncate(take);
+                }
             }
         }
         _ => {
