@@ -21,7 +21,7 @@ for platform in debian-openssl-3.0.x windows; do
   fi
   for binary in "${binaries[@]}"; do
     source_dir="$artifacts/$platform"
-    destination="$mirror/master/$revision/$platform"
+    destination="$mirror/all_commits/$revision/$platform"
     (
       cd "$source_dir"
       # Accept checksum files produced with Windows line endings.
@@ -51,7 +51,7 @@ for platform in debian-openssl-3.0.x windows; do
   if [[ "$platform" == windows ]]; then
     binaries=(schema-engine.exe query-engine.exe query_engine.dll.node)
   fi
-  destination="$mirror/master/$revision/$platform"
+  destination="$mirror/all_commits/$revision/$platform"
   mkdir -p "$destination"
   for binary in "${binaries[@]}"; do
     for file in "$binary.gz" "$binary.gz.sha256" "$binary.sha256"; do
@@ -60,7 +60,7 @@ for platform in debian-openssl-3.0.x windows; do
   done
 done
 
-git -C "$mirror" add -- "master/$revision"
+git -C "$mirror" add -- "all_commits/$revision"
 if git -C "$mirror" diff --cached --quiet; then
   echo "Artifacts for $revision are already published."
   exit 0

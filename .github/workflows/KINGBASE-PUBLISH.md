@@ -21,13 +21,14 @@ Configure the Actions secret `ENGINES_BINARIES_TOKEN` in
 The publishing job commits verified files to the mirror's `main` branch under:
 
 ```text
-master/<engine-commit>/debian-openssl-3.0.x/
-master/<engine-commit>/windows/
+all_commits/<engine-commit>/debian-openssl-3.0.x/
+all_commits/<engine-commit>/windows/
 ```
 
 After the mirror's Pages deployment, the download root is
-`https://lifeng5210.github.io/prisma-engines-binaries/master/<engine-commit>/`.
-The `master` directory matches Prisma 5's fetch-engine channel. Existing files
+`https://lifeng5210.github.io/prisma-engines-binaries/all_commits/<engine-commit>/`.
+The `all_commits` directory matches the upstream downloader and Prisma 7. The
+local `master` cache directory does not determine the download URL. Existing files
 for a published commit cannot be replaced with different bytes. Concurrent v7
 mirror updates are rebased and retried without force-pushing.
 
@@ -35,6 +36,13 @@ This workflow does not publish npm packages, build the schema Wasm package, or
 change `prisma-v5/packages/engines-version`. Update the npm package's engine
 revision only after verifying the new engine downloads. A successful native
 build does not replace KES database regression tests.
+
+For revisions previously published under `master`, run the corrected workflow
+manually on `kingbase` with `enginesRef` set to the pinned engine commit. For the
+current `prisma-v5` pin, use `5e7974bbe8e9bac013093142a54a207bd7a43258`.
+This publishes that revision under `all_commits` without changing the Client's
+engine version. Rerunning an older workflow run still uses its old publishing
+scripts; start a new manual run after pushing the corrected workflow instead.
 
 Run `python3 .github/workflows/utils/testKingbaseArtifacts.py` to verify archive
 validation, immutable revisions, repeat publication, and concurrent v7 updates

@@ -113,5 +113,5 @@ jobs:
         env:
           ENGINE_REVISION: ${{ needs.resolve.outputs.revision }}
         run: |
-          printf 'Mirror repository: https://github.com/lifeng5210/prisma-engines-binaries/tree/main/master/%s\n' "$ENGINE_REVISION" >> "$GITHUB_STEP_SUMMARY"
-          printf 'Download base after Pages deployment: https://lifeng5210.github.io/prisma-engines-binaries/master/%s/\n' "$ENGINE_REVISION" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Mirror repository: https://github.com/lifeng5210/prisma-engines-binaries/tree/main/all_commits/%s\n' "$ENGINE_REVISION" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Download base after Pages deployment: https://lifeng5210.github.io/prisma-engines-binaries/all_commits/%s/\n' "$ENGINE_REVISION" >> "$GITHUB_STEP_SUMMARY"

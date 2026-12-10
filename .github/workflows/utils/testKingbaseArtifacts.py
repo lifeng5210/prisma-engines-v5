@@ -56,7 +56,7 @@ class PublicationTests(unittest.TestCase):
 
     def test_publish_both_platforms_and_repeat_without_new_commit(self):
         self.publish()
-        published = self.mirror / "master" / REVISION
+        published = self.mirror / "all_commits" / REVISION
         self.assertEqual(len(list(published.rglob("*.gz"))), 6)
         head = self.git("-C", str(self.mirror), "rev-parse", "HEAD")
         self.assertEqual(head, self.git("--git-dir", str(self.remote), "rev-parse", "refs/heads/main"))
@@ -71,12 +71,12 @@ class PublicationTests(unittest.TestCase):
     def test_bad_uncompressed_hash_is_rejected(self):
         (self.artifacts / "windows/query_engine.dll.node.sha256").write_text("0" * 64 + "  query_engine.dll.node\n")
         self.publish(success=False)
-        self.assertFalse((self.mirror / "master").exists())
+        self.assertFalse((self.mirror / "all_commits").exists())
 
     def test_missing_platform_is_rejected(self):
         (self.artifacts / "windows/schema-engine.exe.gz").unlink()
         self.publish(success=False)
-        self.assertFalse((self.mirror / "master").exists())
+        self.assertFalse((self.mirror / "all_commits").exists())
 
     def test_published_revision_cannot_be_replaced(self):
         self.publish()
