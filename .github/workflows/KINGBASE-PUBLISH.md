@@ -11,6 +11,10 @@ engine executable, and Node-API query engine library, including both KES modes.
 The workflow checks all three embedded revisions and generates gzip archives
 plus compressed and uncompressed SHA256 checksums.
 
+Linux release builds keep normal compiler warnings. The Rust setup action must
+not inject its default `-D warnings`: existing Prisma 5 warnings on the pinned
+toolchain otherwise fail compilation. Windows retains its static CRT flags.
+
 Configure the Actions secret `ENGINES_BINARIES_TOKEN` in
 `lifeng5210/prisma-engines-v5`. It must grant Contents read/write access to
 `lifeng5210/prisma-engines-binaries`. The source checkout only needs read access.
