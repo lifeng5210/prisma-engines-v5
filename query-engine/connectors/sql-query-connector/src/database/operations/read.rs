@@ -29,11 +29,20 @@ fn read_batch_size(
     if ctx.is_kingbase_oracle() {
         use quaint::visitor::{KingbaseOracle, Visitor};
 
-        fn largest_filter(filter: &Filter) -> usize {
+        fn in_filters(filter: &Filter) -> (usize, usize) {
             match filter {
-                Filter::Scalar(filter) => filter.len(),
-                Filter::And(filters) | Filter::Or(filters) => filters.iter().map(largest_filter).max().unwrap_or(0),
-                _ => 0,
+                Filter::Scalar(filter)
+                    if matches!(filter.condition, ScalarCondition::In(_) | ScalarCondition::NotIn(_)) =>
+                {
+                    (1, filter.len())
+                }
+                Filter::And(filters) | Filter::Or(filters) => filters
+                    .iter()
+                    .map(in_filters)
+                    .fold((0, 0), |(count, size), (next_count, next_size)| {
+                        (count + next_count, size.max(next_size))
+                    }),
+                _ => (0, 0),
             }
         }
 
@@ -49,9 +58,13 @@ fn read_batch_size(
             );
             let (_, params) = KingbaseOracle::build(query)?;
             if params.len() > limit {
-                let filter_size = args.filter.as_ref().map(largest_filter).unwrap_or(0);
+                let (filter_count, filter_size) = args.filter.as_ref().map(in_filters).unwrap_or_default();
                 let remaining = limit.saturating_sub(params.len().saturating_sub(filter_size));
-                if remaining == 0 || !args.should_batch(remaining) {
+                // The generic batcher clones the other filters for every batch.
+                // Shrinking one of several IN lists to fit the others can create
+                // thousands of copies of a large list. Keep multi-IN queries on
+                // the parameter-limit error path instead.
+                if filter_count != 1 || remaining == 0 || !args.should_batch(remaining) {
                     return Err(SqlError::QueryParameterLimitExceeded(
                         "The query exceeds the parameter limit and cannot be split into smaller IN filters.".into(),
                     ));
