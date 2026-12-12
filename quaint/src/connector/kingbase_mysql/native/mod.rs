@@ -234,10 +234,6 @@ impl KingbaseMysql {
                 .with_current_subscriber(),
         );
 
-        // MySQL TIMESTAMP is session-zone dependent when serialized into JSON.
-        // Prisma DateTime values are UTC in both query and join load strategies.
-        timeout::socket(url.socket_timeout(), client.simple_query("SET TIME ZONE 'UTC'")).await?;
-
         Ok(Self {
             client,
             operation: Mutex::new(()),
@@ -704,6 +700,8 @@ mod tests {
     #[tokio::test]
     async fn timestamps_preserve_utc_in_binary_and_json_results() {
         let connection = Quaint::new(CONN_STR.as_str()).await.unwrap();
+        // This test compares UTC JSON text. The caller, not the connector, selects the session zone.
+        connection.raw_cmd("SET TIME ZONE 'UTC'").await.unwrap();
         let table = format!("r3_timestamp_{}", uuid::Uuid::new_v4().simple());
         connection
             .raw_cmd(&format!(
@@ -734,6 +732,75 @@ mod tests {
         let json = row[2].as_json().unwrap();
         assert_eq!(json["ts"], json["dt"]);
         assert_eq!(json["ts"], "2016-09-24 14:01:30.213000");
+    }
+
+    #[tokio::test]
+    async fn connections_preserve_configured_timezones_and_timestamp_instants() {
+        let base_url = url::Url::parse(CONN_STR.as_str()).unwrap();
+        let options = base_url
+            .query_pairs()
+            .find(|(name, _)| name == "options")
+            .map(|(_, value)| value.into_owned())
+            .unwrap_or_default();
+        let parameters = base_url
+            .query_pairs()
+            .filter(|(name, _)| name != "options")
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect::<Vec<_>>();
+        let instant = chrono::DateTime::parse_from_rfc3339("2016-09-24T14:01:30.213Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        for (timezone, expected_json_time) in [
+            ("UTC", "2016-09-24 14:01:30.213000"),
+            ("Asia/Shanghai", "2016-09-24 22:01:30.213000"),
+            ("America/New_York", "2016-09-24 10:01:30.213000"),
+        ] {
+            let mut url = base_url.clone();
+            url.query_pairs_mut()
+                .clear()
+                .extend_pairs(parameters.clone())
+                .append_pair("options", &format!("{options}\t-c\ttimezone={timezone}"));
+            let connection = Quaint::new(url.as_str()).await.unwrap();
+            let zone = connection.query_raw("SHOW TIME ZONE", &[]).await.unwrap();
+            assert_eq!(zone.first().unwrap()[0].as_str(), Some(timezone));
+
+            let table = format!("r3_session_zone_{}", uuid::Uuid::new_v4().simple());
+            connection
+                .raw_cmd(&format!("CREATE TEMPORARY TABLE `{table}` (ts TIMESTAMP(3))"))
+                .await
+                .unwrap();
+            connection
+                .execute_raw(
+                    &format!("INSERT INTO `{table}` VALUES (?)"),
+                    &[Value::datetime(instant)],
+                )
+                .await
+                .unwrap();
+            let rows = connection
+                .query_raw(&format!("SELECT ts, JSON_OBJECT('ts', ts) FROM `{table}`"), &[])
+                .await
+                .unwrap();
+            let row = rows.first().unwrap();
+            assert_eq!(row[0].as_datetime(), Some(instant));
+            // Raw JSON follows the database session zone, just as it does with the V7 adapter.
+            assert_eq!(row[1].as_json().unwrap()["ts"], expected_json_time);
+
+            // Relation queries use this AST path. Its JSON timestamp must represent
+            // the same UTC time as the direct read, independently of the session zone.
+            let timestamp = crate::ast::Column::from("ts")
+                .type_family(crate::ast::TypeFamily::DateTime)
+                .native_column_type(Some("TIMESTAMP"));
+            let query = crate::ast::Select::from_table(table.as_str())
+                .value(crate::ast::json_build_object(vec![("ts".into(), timestamp.into())]));
+            let normalized = connection.query(query.into()).await.unwrap();
+            assert_eq!(
+                normalized.first().unwrap()[0].as_json().unwrap()["ts"],
+                "2016-09-24 14:01:30.213000"
+            );
+            let zone = connection.query_raw("SHOW TIME ZONE", &[]).await.unwrap();
+            assert_eq!(zone.first().unwrap()[0].as_str(), Some(timezone));
+        }
     }
 
     #[tokio::test]

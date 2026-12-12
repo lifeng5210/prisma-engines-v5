@@ -106,6 +106,16 @@ fn visit_json_build_obj_expr<'a>(visitor: &mut Mysql<'a>, expr: Expression<'a>) 
             (_, Some("FLOAT")) => {
                 return visitor.surround_with("CAST(", " AS CHAR)", |visitor| visitor.visit_expression(expr));
             }
+            (Some(TypeFamily::DateTime), Some("TIMESTAMP")) => {
+                // KES renders TIMESTAMP JSON in the session zone, while Prisma parses
+                // relation DateTime text as UTC. Normalize this value without changing
+                // the caller's session zone. DATETIME already contains UTC wall time.
+                return visitor.surround_with(
+                    "to_char(CAST(",
+                    " AS pg_catalog.timestamptz) AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US')",
+                    |visitor| visitor.visit_expression(expr),
+                );
+            }
             _ => {}
         }
     }
